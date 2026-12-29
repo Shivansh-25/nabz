@@ -1,0 +1,193 @@
+/// Draws made-up readings without a window, for pictures: `pulse --render SCENE` writes one frame
+/// to stdout as raw BGRA, twice the size in points. Nothing is read from the machine.
+/// `pulse --render default | ffmpeg -f rawvideo -pix_fmt bgra -s 2480x1640 -i - default.png`
+namespace pulse.shots
+
+priv const SCENES: str = "settings keys asking default tree picked search busy small memory disk network battery ending stuck"
+priv const GB: u64 = 1073741824
+priv const MB: u64 = 1048576
+
+priv const BROWSER: u32 = 410
+priv const COMPILER: u32 = 431
+priv const PROCS: u64 = 1059
+
+pub fn run(args: [str]) -> u8 needs { ui.WindowHost, pulse.Skin, std.sys.Stdio } {
+    let scene = if args.len > 0 { args[0].clone() } else { "default" }
+    if !std.text.contains(SCENES, scene) {
+        std.sys.Stdio.eprintln("usage: pulse --render SCENE, one of: $SCENES")
+        return 2
+    }
+    let (w, h) = if scene == "small" || scene == "keys" { (960.0f32, 640.0f32) } else { (1240.0f32, 820.0f32) }
+    let sh = ui.Window.open(w, h, "Pulse", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless)
+    if !sh.is_open() { return 3 }
+    defer sh.close()
+    pulse.load_font(mut sh)
+    let app = pulse.App { w, h }
+    app.liquid = pulse.dress(sh)
+    if std.os.target_os() == 1 && !app.liquid { std.sys.Stdio.eprintln("pulse: the shaders do not compile"); return 6 }
+    stage(mut app, scene)
+    if scene == "settings" { app.act(.Sheet(.Settings)) } else if scene == "keys" { app.act(.Sheet(.Keys)); }
+    render(mut app, mut sh, w, h)
+}
+
+/// A repeatable stand-in for chance.
+priv fn chance(seed: u64) -> u64 { (seed % 100000 * 48271 + 12820163) % 2147483647 }
+
+priv fn proc(mut all: Vec<pulse.Proc>, pid: u32, ppid: u32, resp: u32, name: str, cpu: f32, mem: u64, role: u32, flags: u32, threads: u32) {
+    all.push(pulse.Proc { pid, ppid, resp, uid: 501, start_us: 1, cpu, mem: mem * MB, threads, flags, role, name: name.clone() })
+}
+
+priv fn processes(busy: bool) -> Vec<pulse.Proc> {
+    let all: Vec<pulse.Proc> = []
+    let app = pulse.MEASURED | pulse.APP
+    let rough = pulse.MEASURED | pulse.COARSE
+    let heat: f32 = if busy { 4.0 } else { 1.0 }
+    proc(mut all, 1, 0, 1, "launchd", 0.3, 31, 0, rough, 4)
+    proc(mut all, 112, 1, 112, "WindowServer", 14.8 * heat, 1210, 0, rough, 31)
+
+    proc(mut all, BROWSER, 1, BROWSER, "Ardia", 11.2 * heat, 684, 0, app, 64)
+    proc(mut all, 411, BROWSER, BROWSER, "Ardia Helper (GPU)", 23.4 * heat, 912, 2, 1, 22)
+    proc(mut all, 412, BROWSER, BROWSER, "Ardia Helper", 3.1, 118, 3, 1, 14)
+    proc(mut all, 413, BROWSER, BROWSER, "Ardia Helper", 0.2, 46, 4, 1, 8)
+    let tabs = ["GitHub · blood: the Blood language", "Figma", "Linear · Pulse", "Wikipedia · Process (computing)", "YouTube", "Hacker News"]
+    for i in 0..tabs.len {
+        let n = i.to_u32()
+        proc(mut all, 420 + n, BROWSER, BROWSER, tabs[i], if i == 4 { 41.0 * heat } else { 0.4 + i.to_f32() * 1.3 }, 610 - i * 84, 1, 1, 19)
+    }
+    proc(mut all, 428, BROWSER, BROWSER, "uBlock Origin Lite", 0.6, 96, 8, 1, 8)
+    proc(mut all, 429, BROWSER, BROWSER, "1Password", 0.1, 74, 8, 1, 8)
+    proc(mut all, COMPILER, 1, BROWSER, "MTLCompilerService", 6.7, 143, 10, 1, 7)
+
+    proc(mut all, 600, 1, 600, "Ghostty", 4.2, 311, 0, app, 17)
+    proc(mut all, 601, 600, 600, "login", 0.0, 9, 0, rough, 8)
+    proc(mut all, 602, 601, 600, "zsh", 0.0, 7, 0, 1, 8)
+    proc(mut all, 603, 602, 600, "claude", 38.6 * heat, 742, 0, 1, 21)
+    proc(mut all, 604, 603, 600, "node", 9.3 * heat, 388, 0, 1, 12)
+    proc(mut all, 605, 604, 600, "esbuild", 52.0 * heat, 204, 0, 1, 18)
+    proc(mut all, 606, 603, 600, "rg", 71.5 * heat, 36, 0, 1, 6)
+
+    proc(mut all, 700, 1, 700, "Zed", 8.8 * heat, 866, 0, app, 46)
+    proc(mut all, 701, 700, 700, "blood lsp", 64.0 * heat, 1490, 0, 1, 16)
+    proc(mut all, 702, 700, 700, "prettier", 1.1, 122, 0, 1, 8)
+
+    proc(mut all, 800, 1, 800, "Spotify", 6.4, 402, 0, app, 41)
+    proc(mut all, 801, 800, 800, "Spotify Helper (GPU)", 2.2, 188, 2, 1, 8)
+    proc(mut all, 802, 800, 800, "Spotify Helper", 0.9, 61, 5, 1, 8)
+    proc(mut all, 803, 800, 800, "Spotify Helper (Renderer)", 1.4, 291, 7, 1, 8)
+
+    proc(mut all, 900, 1, 900, "Slack", 2.6, 356, 0, app, 38)
+    proc(mut all, 901, 900, 900, "Slack Helper (Renderer)", 1.9, 524, 1, 1, 8)
+    proc(mut all, 902, 900, 900, "Slack Helper (GPU)", 0.7, 132, 2, 1, 8)
+
+    proc(mut all, 950, 1, 950, "Finder", 0.4, 164, 0, app, 8)
+    proc(mut all, 951, 1, 950, "QuickLookUIService", 0.0, 58, 10, 1, 8)
+    proc(mut all, 960, 1, 960, "mds_stores", 17.9 * heat, 233, 0, rough, 8)
+    proc(mut all, 961, 1, 961, "kernelmanagerd", 0.0, 0, 0, pulse.COARSE, 8)
+    proc(mut all, 962, 1, 962, "trustd", 1.2, 27, 0, 1, 8)
+
+    let daemons = ["cfprefsd", "distnoted", "mdworker_shared", "lsd", "secinitd", "tccd", "knowledge-agent", "cloudd", "sharingd", "bird", "rapportd", "nsurlsessiond", "containermanagerd", "logd", "notifyd", "powerd", "coreaudiod", "bluetoothd", "airportd", "usernoted"]
+    let n: u32 = 2000
+    while all.len() < PROCS {
+        let r = chance(n.to_u64())
+        let cpu = if r % 23 == 0 { (r % 90).to_f32() * 0.04 } else { 0.0 }
+        let at = all.len() % daemons.len
+        proc(mut all, n, 1, n, daemons[at], cpu, 2 + r % 38, 0, if r % 3 == 0 { rough } else { pulse.MEASURED }, (2 + r % 7).to_u32())
+        n += 1
+    }
+    all
+}
+
+priv fn readings(busy: bool) -> pulse.Snapshot {
+    let quiet = [0.62f32, 0.41, 0.33, 0.18, 0.12, 0.77, 0.69, 0.55, 0.38, 0.29, 0.24, 0.16, 0.11, 0.07, 0.04]
+    let hard = [1.0f32, 0.97, 0.92, 0.88, 0.71, 0.99, 0.96, 0.94, 0.9, 0.86, 0.82, 0.79, 0.67, 0.58, 0.49]
+    let loads: Vec<f32> = []
+    let kinds: Vec<str> = []
+    for i in 0..quiet.len {
+        loads.push(if busy { hard[i] } else { quiet[i] })
+        kinds.push(if i < 5 { "Super" } else { "Performance" })
+    }
+    let system = pulse.System {
+        at_ns: 1, mem_total: 24 * GB, mem_app: if busy { 14 * GB } else { 8 * GB + 300 * MB }, mem_wired: 3 * GB + 120 * MB
+        mem_compressed: if busy { 4 * GB } else { 1 * GB + 700 * MB }, mem_cached: if busy { 1 * GB } else { 6 * GB + 400 * MB }, mem_free: 1 * GB
+        swap_used: if busy { 3 * GB + 200 * MB } else { 412 * MB }, swap_total: 4 * GB, pressure: if busy { 2 } else { 1 }, cores: 15
+        load1: if busy { 17.3 } else { 5.2 }, load5: if busy { 11.0 } else { 4.8 }, load15: 4.1
+        available: if busy { 17 } else { 57 }, disk_free: 412_000_000_000, disk_total: 994_000_000_000, net_in: 1_480_000_000, net_out: 212_000_000
+        watts: if busy { 38.4 } else { 10.9 }, battery: 1, charge: if busy { 14 } else { 82 }, minutes: if busy { 41 } else { 372 }, cycles: 13
+    }
+    let procs = processes(busy)
+    for i in 0..procs.len() {
+        if procs[i].flags & pulse.COARSE != 0 { continue }
+        let c = procs[i].cpu
+        let r = chance(procs[i].pid.to_u64())
+        procs[i].flow = [c * 9.0e3 * (r % 5).to_f32(), c * 2.1e4 * (r % 4).to_f32(), c * 6.0e4 * (r % 3).to_f32(), c * 1.4e4 * (r % 7).to_f32(), c * 0.021]
+    }
+    pulse.Snapshot { system, loads, kinds, procs, flow: [3.4e6f32, 11.8e6, 8.6e6, 1.9e6, system.watts] }
+}
+
+/// Puts the app in the state of a scene, with its liquid at rest.
+priv fn stage(mut a: pulse.App, scene: str) {
+    let busy = scene == "busy"
+    a.take(readings(busy))
+    a.cpu_past.clear()
+    a.press_past.clear()
+    a.flow_past.clear()
+    for i in 0..pulse.HISTORY {
+        let t = i.to_f32()
+        let wobble = std.f32.sin(t * 0.23) * 0.09 + std.f32.sin(t * 0.71) * 0.04 + std.f32.sin(t * 1.37) * 0.02
+        let rise: f32 = if busy && i > 55 { std.num.min((t - 55.0) * 0.04, 0.5) } else { 0.0 }
+        a.cpu_past.push(std.num.clamp(a.cpu + wobble + rise - (if busy { 0.5 } else { 0.0 }), 0.02, 1.0))
+        a.press_past.push(std.num.clamp(a.press - 0.06 + t * 0.0007 + std.f32.sin(t * 0.09) * 0.02 - (if busy { (90.0 - t) * 0.005 } else { 0.0 }), 0.0, 1.0))
+        let burst: f32 = (chance(i * 7 + 3) % 100).to_f32() / 100.0
+        let big: f32 = if i % 17 < 4 { 6.0 } else { 0.4 }
+        a.flow_past.push([burst * big * 1.0e6, (1.0 - burst) * big * 2.4e6, burst * big * 1.7e6, (1.0 - burst) * 5.0e5, a.snap.flow[4] + wobble * 30.0])
+    }
+    for i in 0..a.vessels.len() {
+        let v = a.vessels[i]
+        v.level = v.goal
+        v.stir = if i == 5 { 0.55 } else { 0.08 }
+        a.vessels[i] = v
+    }
+    a.shown_cpu = a.cpu
+    a.shown_mem = a.used().to_f64()
+    a.shown_press = a.press
+    match scene { "memory" | "busy" => a.act(.Look(.Memory)), "disk" => a.act(.Look(.Disk)), "network" | "stuck" => a.act(.Look(.Network)), "battery" => a.act(.Look(.Battery)), _ => {} }
+    a.time = 2.6
+    if scene == "tree" || scene == "picked" || scene == "small" {
+        a.act(.Toggle(BROWSER))
+    }
+    if scene == "picked" || scene == "small" {
+        a.act(.Pick(COMPILER))
+        a.detail = pulse.Detail {
+            pid: COMPILER
+            path: "/System/Library/Frameworks/Metal.framework/Versions/A/XPCServices/MTLCompilerService.xpc/Contents/MacOS/MTLCompilerService"
+            args: "MTLCompilerService --bundle-identifier com.example.ardia.helper.renderer --compiler-version 32023.404 --language-version 3.2"
+        }
+    }
+    if scene == "asking" { a.act(.EndRow(700)) }
+    if scene == "ending" || scene == "stuck" {
+        a.act(.Reveal(700))
+        a.act(.End)
+        if scene == "stuck" { a.act(.EndNow(false)); a.sent(0); a.watch(true, 4.0); a.ending.helpers = [(701, 1), (702, 1)]; a.act(.EndHelpers) }
+    }
+    if scene == "search" { a.act(.Search("helper")) }
+}
+
+priv fn render(mut app: pulse.App, mut sh: ui.Window, w: f32, h: f32) -> u8 needs { ui.WindowHost, std.sys.Stdio } {
+    let scene = ui.Scene.open<pulse.Msg>(2048, w, h)
+    let px: buf<u8> = std.buf.new<u8>()
+    let n: u64 = 0
+    // Two frames: the first lays out, the second is the one to keep.
+    for frame in 0..2u64 {
+        scene.input_with(mut app, .Tick { now_ns: (frame + 1) * 16_666_667 }, pulse.draw) { mut a, move msg, move cmds => a.act(msg); move cmds }
+        scene.invalidate()
+        let kind = scene.step_host_with(app, mut sh, pulse.draw)
+        let _ = sh.present_offscreen(mut scene, kind, true)
+        n = sh.pixel_size().byte_len()
+        if n == 0 { std.sys.Stdio.eprintln("pulse: no headless render target"); return 4 }
+    }
+    if px.len() != n { px = std.buf.filled<u8>(n, 0) }
+    let got = { let into: [u8] = std.buf.slice_u8_mut(mut px, 0, n); sh.read_pixels(mut into) }
+    if got != n { return 4 }
+    try { std.sys.Stdio.write_out(px.slice(0, n))? } catch { std.sys.IoError { .. } => return 5 }
+    0
+}

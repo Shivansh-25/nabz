@@ -1,0 +1,111 @@
+# Pulse
+
+An activity monitor for macOS: every core, memory pressure, disk, network, battery, and a
+process tree that puts helpers under the app that owns them. It can also end a process.
+Written in Blood.
+
+## Run
+
+    open dist/Pulse.app
+
+In a terminal:
+
+    dist/Pulse.app/Contents/MacOS/Pulse --tree Ardia
+
+## Build
+
+Needs Blood 0.0.26 and Apple's command line tools.
+
+    scripts/package.sh     # dist/Pulse.app, signed for this Mac only
+    blood check . && blood test .
+
+`native/sampler_test.c` and `native/end_test.m` test the native parts. Each says how to build it.
+
+## The five vitals
+
+Click a tile, or press 1 to 5. The graph, the facts and the list all switch to it.
+
+| Key | Tile | The list then shows |
+|---|---|---|
+| 1 | CPU | CPU, highest first |
+| 2 | Memory | memory; the graph is pressure |
+| 3 | Disk | read and write per second |
+| 4 | Network | down and up per second |
+| 5 | Battery (laptops only) | CPU power |
+
+Memory pressure is the share of memory macOS could not hand out right now. Normal, Warning and
+Critical are macOS's own verdict.
+
+## Keys
+
+Press `?` for this list in the app. The arrows, Return and Cmd+Delete work too.
+
+| Key | Does |
+|---|---|
+| `j` `k` | down, up |
+| `gg` `G` | first, last |
+| `Ctrl d` `Ctrl u` | half a page down, up |
+| `l` `h` | open and go in, close and go out |
+| `E` | expand all, or collapse all |
+| `/` | search; Return keeps the result, Esc clears it |
+| `dd` | ask to end the picked row, then `y` or `n` |
+| `1` to `5` | the tiles |
+| `p` | pause |
+| `Cmd ,` | settings |
+
+## Settings
+
+"Settings" at the bottom left, or Cmd+comma.
+
+| Setting | Choices (first is the default) |
+|---|---|
+| Open at login | Off, On: starts in the menu bar, without a window |
+| Closing the window | Hides, Quits |
+| Menu bar | Both, CPU, Mem, Dot (no figures) |
+| Menu bar refresh | 5 s; also 2, 10 or 30 s |
+| Window refresh | 2 s; also 1 or 5 s |
+| While you use other apps | Rest, Live: keeps your pace and the animation, for more memory and CPU |
+| Liquid | Moves, Still |
+
+View, tile and sorting are remembered without asking.
+
+## Ending a process
+
+Point at a row, click its **×**, then **Quit** (apps) or **Stop** (the rest) in the same row.
+Or pick it and press Cmd+Delete, then Return. A row without × cannot be ended.
+An app gets the same request as Cmd+Q, so it can still ask you to save.
+If it is still there after 3 seconds, the right side offers to force it, which loses unsaved work.
+"Also force its helpers" adds only programs inside that app's own bundle.
+Pulse refuses to end itself, other users' processes, and those your login session needs.
+
+## Menu bar and resting
+
+The menu bar shows CPU and memory in use for as long as Pulse runs, and a dot for memory pressure:
+green is normal, yellow high, red critical. Its menu has both with a level,
+and the three apps using most of each; click one to see it in the window. Closing the window (red button, Cmd+W) leaves Pulse there,
+unless you chose Quits. Cmd+Q always quits.
+
+While Pulse is the app you are using, the liquid moves and the pace is the one you chose. Otherwise
+it rests: a redraw every 5 seconds, every 10 after a minute, every 30 after ten minutes, and no
+animation. The menu bar keeps its own pace, and slows the same way once nobody touches the Mac. The footer says so. A Mac nobody has touched for 5 minutes counts as unused too.
+
+## The three views
+
+- **By owner** (default): a helper sits under the app responsible for it.
+- **By launch**: the plain parent PID, as `ps` and btop show it.
+- **Flat**: no tree.
+
+In the trees, a row's CPU and memory include everything below it. 100% CPU is one full core.
+The order holds still while the pointer is over the list.
+
+## Limits
+
+- "–" means macOS will not tell. Disk use and CPU power are only known for your own processes.
+- Per-process network covers open connections. Very short ones can be missed.
+- CPU power leaves out the screen, graphics and radios, so it is far below the whole Mac's.
+- Browser tab titles are not available to other programs. You see the kind of helper.
+- For other users' processes (WindowServer, system daemons) macOS only gives the
+  resident size, which can be far below Activity Monitor's figure.
+- Only run on one Apple silicon Mac, macOS 27. Built for macOS 15 or later.
+  The app is arm64 only. Intel Macs are untested.
+- Not notarised, so another Mac will warn before opening it.

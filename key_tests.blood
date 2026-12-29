@@ -1,0 +1,155 @@
+/// Settings, and the keyboard as the window gets it.
+namespace pulse.shots
+
+priv fn key(mut scene: ui.Scene<pulse.Msg>, mut sh: ui.Window, mut app: pulse.App, k: ui.KeyIn, mods: ui.Mods = ui.Mods {}) {
+    send(mut scene, mut sh, mut app, .Key { key: k, mods })
+}
+
+/// Types `s` one key at a time.
+priv fn keys(mut scene: ui.Scene<pulse.Msg>, mut sh: ui.Window, mut app: pulse.App, s: str) {
+    for c in s.chars() { key(mut scene, mut sh, mut app, .Char { ch: c }) }
+}
+
+priv fn at(app: pulse.App) -> i64 {
+    let .Some(pid) = app.picked else { return -1 }
+    for i in 0..app.rows.len() { if app.rows[i].pid == pid { return i.to_i64() } }
+    -1
+}
+
+test "vim: j k gg G Ctrl+D, and digits still pick tiles" {
+    let app = pulse.App { w: 1240.0, h: 820.0 }
+    stage(mut app, "default")
+    let sh = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<pulse.Msg>(2048, 1240.0, 820.0)
+    send(mut scene, mut sh, mut app, .Tick { now_ns: 16_666_667 })
+    keys(mut scene, mut sh, mut app, "ggjjk")
+    assert at(app) == 1
+    key(mut scene, mut sh, mut app, .Char { ch: 'g' }, ui.Mods { shift: true })
+    assert at(app) == app.rows.len().to_i64() - 1 && app.scroll > 0.0
+    keys(mut scene, mut sh, mut app, "gg")
+    assert at(app) == 0 && app.scroll == 0.0
+    key(mut scene, mut sh, mut app, .Char { ch: 'd' }, ui.Mods { ctrl: true })
+    assert at(app) > 5 && app.ending.stage == .Idle && app.pending == 0
+    key(mut scene, mut sh, mut app, .Char { ch: 'u' }, ui.Mods { ctrl: true })
+    assert at(app) == 0
+    keys(mut scene, mut sh, mut app, "4p?")
+    assert app.lens == .Network && app.paused && app.sheet == .Keys
+    key(mut scene, mut sh, mut app, .Escape)
+    assert app.sheet == .None && app.picked is .Some(_)
+    app.act(.Sheet(.Settings))
+    app.act(.Look(.Cpu))
+    assert app.sheet == .None
+}
+
+test "vim: l goes in, h comes out" {
+    let app = pulse.App { w: 1240.0, h: 820.0 }
+    stage(mut app, "default")
+    app.act(.OpenAll(false))
+    app.pick(BROWSER)
+    app.vim('l')
+    assert app.open.contains(BROWSER) && app.picked == .Some(BROWSER)
+    app.vim('l')
+    assert app.picked != .Some(BROWSER)
+    app.vim('h')
+    assert app.picked == .Some(BROWSER)
+    app.vim('h')
+    assert !app.open.contains(BROWSER)
+}
+
+test "vim: E opens everything, then closes everything" {
+    let app = pulse.App { w: 1240.0, h: 820.0 }
+    stage(mut app, "default")
+    let sh = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<pulse.Msg>(2048, 1240.0, 820.0)
+    send(mut scene, mut sh, mut app, .Tick { now_ns: 16_666_667 })
+    app.act(.OpenAll(false))
+    scene.invalidate()
+    let few = app.rows.len()
+    key(mut scene, mut sh, mut app, .Char { ch: 'E' }, ui.Mods { shift: true })
+    assert app.any_open() && app.rows.len() > few
+    // A helper folded away leaves the app it belongs to picked.
+    app.pick(411)
+    scene.invalidate()
+    key(mut scene, mut sh, mut app, .Char { ch: 'e' }, ui.Mods { shift: true })
+    assert !app.any_open() && app.rows.len() == few && app.picked == .Some(BROWSER)
+    key(mut scene, mut sh, mut app, .Char { ch: 'e' })
+    assert app.rows.len() == few
+    // Closing each by hand counts as closed too.
+    app.vim('E')
+    for r in app.rows.clone() { if r.kids > 0 { app.act(.Toggle(r.pid)) } }
+    assert !app.any_open()
+    app.act(.Shape(.Flat))
+    app.vim('E')
+    assert !app.any_open()
+}
+
+test "vim: dd only asks, y answers, nothing forces" {
+    let app = pulse.App { w: 1240.0, h: 820.0 }
+    stage(mut app, "default")
+    let sh = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<pulse.Msg>(2048, 1240.0, 820.0)
+    send(mut scene, mut sh, mut app, .Tick { now_ns: 16_666_667 })
+    app.pick(700)
+    scene.invalidate()
+    keys(mut scene, mut sh, mut app, "d")
+    assert app.ending.stage == .Idle && app.pending == 'd'
+    keys(mut scene, mut sh, mut app, "d")
+    assert app.ending.stage == .Ask && app.ending.pid == 700 && app.ending.in_row && app.order.is_none()
+    // More of the same key, as when it is held down, answers nothing.
+    keys(mut scene, mut sh, mut app, "ddddjj")
+    assert app.ending.stage == .Ask && app.picked == .Some(700) && app.order.is_none()
+    keys(mut scene, mut sh, mut app, "n")
+    assert app.ending.stage == .Idle && app.order.is_none()
+    keys(mut scene, mut sh, mut app, "ddy")
+    let .Some(o) = app.order else { assert false; return }
+    assert o.pid == 700 && !o.force
+    app.sent(0)
+    app.watch(true, 4.0)
+    assert app.ending.stage == .Stuck
+    keys(mut scene, mut sh, mut app, "y")
+    key(mut scene, mut sh, mut app, .Enter)
+    assert app.order.is_none() && app.ending.stage == .Stuck
+    keys(mut scene, mut sh, mut app, "dd")
+    key(mut scene, mut sh, mut app, .Enter)
+    // Asking again is as polite as the first time.
+    let .Some(again) = app.order else { assert false; return }
+    assert !again.force
+}
+
+test "vim: / types into the search, Return goes back to the list, Esc clears" {
+    let app = pulse.App { w: 1240.0, h: 820.0 }
+    stage(mut app, "default")
+    let sh = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<pulse.Msg>(2048, 1240.0, 820.0)
+    send(mut scene, mut sh, mut app, .Tick { now_ns: 16_666_667 })
+    keys(mut scene, mut sh, mut app, "/")
+    assert !scene.focused().is_none()
+    send(mut scene, mut sh, mut app, .Commit { text: "jd" })
+    assert app.query == "jd" && app.pending == 0
+    app.act(.Search("ghostty"))
+    scene.invalidate()
+    key(mut scene, mut sh, mut app, .Enter)
+    assert scene.focused().is_none() && app.query == "ghostty" && app.picked is .Some(_)
+    key(mut scene, mut sh, mut app, .Escape)
+    assert app.query == ""
+}
+
+test "choices survive a restart, nonsense does not" {
+    let a = pulse.App {}
+    a.restore([pulse.UNSET; 13])
+    assert a.settings == pulse.Settings {} && a.pace == 1 && a.lens == .Cpu && a.sort == .Cpu
+    a.act(.Pace(2))
+    a.act(.Look(.Disk))
+    a.act(.SortBy(.Write))
+    a.act(.Choose(.Still, true))
+    a.act(.Bar(.Memory))
+    a.act(.BarPace(3))
+    let b = pulse.App {}
+    b.restore(a.prefs())
+    assert b.pace == 2 && b.lens == .Disk && b.sort == .Write && b.settings.still && b.settings.bar == .Memory && b.settings.bar_pace == 3
+    b.restore([99; 13])
+    assert b.pace == 2 && b.lens == .Disk && b.sort == .Write
+    // A sort of another tile has no column here.
+    b.restore([0, 0, 0, 0, 1, 0, 0, 6, -5, 3, 5, 7, 9])
+    assert b.sorts[0] == .Cpu && b.sorts[1] == .Memory
+}

@@ -1,0 +1,369 @@
+/// Pulse shows what the machine is doing and who is behind it. It only reads, except for ending a
+/// process the person picked and confirmed.
+namespace pulse
+
+/// What the window asks of the sampler. It sleeps on these between readings.
+@derive(Copy) pub enum Ask { Pace { ns: u64, slow: u32 }, Now, About { pid: u32, start_us: u64 } }
+pub enum News { Reading(Snapshot), About(Detail) }
+
+/// The slowest anyone needs while another program covers the window.
+priv const COVERED: u64 = 10
+/// Pulse in front of an untouched Mac counts as unused after this many seconds.
+priv const LEFT_ALONE: u64 = 300
+/// Settings was chosen in the menu, not a process.
+priv const SETTINGS: u32 = 0xffffffff
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, Native, Skin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() > 0 {
+            if args[0] == "--render" { return pulse.shots.run(args.view_of()[1..args.len()]) }
+            if args[0] == "--tree" { return print_tree(if args.len() > 1 { args[1].clone() } else { "" }) }
+            // Finder may pass its own flags; anything a person types gets an answer.
+            if args[0] == "--help" || args[0] == "-h" {
+                std.sys.Stdio.eprintln("Pulse, an activity monitor\n  pulse                 open the window\n  pulse --tree [QUERY]  print processes under the app that owns them\n  pulse --render SCENE  draw a made-up scene as raw BGRA")
+                return 0
+            }
+        }
+        let asks: std.sync.Channel<Ask> = std.sync.Channel.unbounded()
+        defer (move asks).release()
+        let news: std.sync.Channel<News> = std.sync.Channel.unbounded()
+        defer (move news).release()
+        let code: u8 = 0
+        scope {
+            let worker = fork { sampler(asks, news) }
+            code = window(asks, news)
+            asks.close()
+            worker.join_ok()
+        }
+        code
+    }
+}
+
+/// CPU time of one process at its last reading.
+@derive(Copy) priv struct Past { start_us: u64, cpu_ns: u64, at_ns: u64, rate: f32, read: u64, write: u64, energy: u64, got: u64, sent: u64, net_at: u64, flow: [f32; 5], can_end: u32 }
+
+/// Turns cumulative counters into rates.
+pub struct Meter {
+    priv raw: Vec<RawProc>
+    priv cores: Vec<RawCore>
+    priv past: std.Map<u32, Past> = std.Map.new()
+    priv last: Vec<RawCore> = []
+    priv before: System = System {}
+}
+
+pub fn Meter.new() -> Meter {
+    let blank = RawProc { pid: 0, ppid: 0, resp: 0, uid: 0, start_us: 0, cpu_ns: 0, cpu_at_ns: 0, mem: 0, threads: 0, flags: 0, role: 0, name_len: 0, name: [0u8; 64], disk_read: 0, disk_write: 0, energy_nj: 0, net_in: 0, net_out: 0 }
+    Meter { raw: Vec.filled(MAX_PROCS, blank), cores: Vec.filled(MAX_CORES, RawCore {}) }
+}
+
+priv fn rate_of(now: RawProc, was: Option<Past>) -> f32 {
+    let .Some(p) = was else { return 0.0 }
+    if p.start_us != now.start_us { return 0.0 }
+    // Figures from ps arrive less often. Until new ones come, the last rate stands.
+    if now.cpu_at_ns <= p.at_ns { return p.rate }
+    if now.cpu_ns < p.cpu_ns || p.at_ns == 0 { return 0.0 }
+    ((now.cpu_ns - p.cpu_ns).to_f64() * 100.0 / (now.cpu_at_ns - p.at_ns).to_f64()).to_f32()
+}
+
+/// Growth per second. Counters that went back count as nothing.
+priv fn per_second(now: u64, was: u64, ns: u64) -> f32 {
+    if now <= was || ns == 0 { return 0.0 }
+    ((now - was).to_f64() * 1.0e9 / ns.to_f64()).to_f32()
+}
+
+/// The rates of one process, in the order of `Proc.flow`.
+priv fn flows_of(r: RawProc, was: Option<Past>, net_at: u64) -> [f32; 5] {
+    let out = [UNKNOWN; 5]
+    let disk = (r.flags & DISK) != 0
+    let net = (r.flags & NET) != 0
+    if disk { out[READ] = 0.0; out[WRITE] = 0.0; if r.energy_nj > 0 { out[POWER] = 0.0 } }
+    if net { out[DOWN] = 0.0; out[UP] = 0.0 }
+    let .Some(p) = was else { return out }
+    if p.start_us != r.start_us { return out }
+    if disk && r.cpu_at_ns > p.at_ns && p.at_ns != 0 {
+        let ns = r.cpu_at_ns - p.at_ns
+        out[READ] = per_second(r.disk_read, p.read, ns)
+        out[WRITE] = per_second(r.disk_write, p.write, ns)
+        if r.energy_nj > 0 { out[POWER] = per_second(r.energy_nj, p.energy, ns) / 1.0e9 }
+    }
+    if net && p.net_at != 0 {
+        // nettop runs less often than the rest. Until it does, its last rates stand.
+        if net_at > p.net_at {
+            out[DOWN] = per_second(r.net_in, p.got, net_at - p.net_at)
+            out[UP] = per_second(r.net_out, p.sent, net_at - p.net_at)
+        } else { out[DOWN] = p.flow[DOWN]; out[UP] = p.flow[UP] }
+    }
+    out
+}
+
+pub fn Meter.read(mut m: Meter, slow: u32) -> Option<Snapshot> needs { Native } {
+    let s = Snapshot {}
+    let sys = System {}
+    let count = Native.sample(mut sys, mut m.cores, mut m.raw, slow)
+    if count < 0 { return .None }
+    s.system = sys
+    if m.before.at_ns != 0 {
+        let ns = sys.at_ns - m.before.at_ns
+        s.flow = [per_second(sys.disk_read, m.before.disk_read, ns), per_second(sys.disk_write, m.before.disk_write, ns), per_second(sys.net_in, m.before.net_in, ns), per_second(sys.net_out, m.before.net_out, ns), sys.watts.abs()]
+    }
+    m.before = sys
+    let n = std.num.min(sys.cores.to_u64(), MAX_CORES)
+    // Fastest level first, then by number, so the order never changes.
+    for level in 0..8u32 {
+        for i in 0..n {
+            let c = m.cores[i]
+            if c.level != level { continue }
+            let load: f32 = 0.0
+            if i < m.last.len() {
+                let l = m.last[i]
+                if c.total > l.total && c.busy >= l.busy { load = ((c.busy - l.busy).to_f64() / (c.total - l.total).to_f64()).to_f32() }
+            }
+            s.loads.push(std.num.min(load, 1.0))
+            let end: u64 = 0
+            while end < 12 && c.kind[end] != 0 { end += 1 }
+            s.kinds.push(std.text.from_utf8_lossy(c.kind[0..end]))
+        }
+    }
+    m.last = m.cores.slice(0, n)
+    let next: std.Map<u32, Past> = std.Map.new()
+    for i in 0..count.to_u64() {
+        let r = m.raw[i]
+        let was = m.past.lookup(r.pid)
+        let cpu = rate_of(r, was)
+        let flow = flows_of(r, was, sys.net_at_ns)
+        // Asked once per process. Other users' are refused without asking.
+        let can_end: u32 = if r.flags & ZOMBIE != 0 { 4 } else if r.flags & COARSE != 0 || r.flags & MEASURED == 0 { 2 } else if was is .Some(w) && w.start_us == r.start_us { w.can_end } else { Native.can_end(r.pid, r.start_us) }
+        if (r.flags & (MEASURED | NET)) != 0 {
+            next.insert(r.pid, Past { start_us: r.start_us, cpu_ns: r.cpu_ns, at_ns: r.cpu_at_ns, rate: cpu, read: r.disk_read, write: r.disk_write, energy: r.energy_nj, got: r.net_in, sent: r.net_out, net_at: sys.net_at_ns, flow, can_end })
+        }
+        s.procs.push(Proc {
+            pid: r.pid, ppid: r.ppid, resp: r.resp, uid: r.uid, start_us: r.start_us, cpu, mem: r.mem, flow
+            threads: r.threads, flags: r.flags, role: r.role, can_end
+            name: std.text.from_utf8_lossy(r.name[0..std.num.min(r.name_len.to_u64(), 64u64)])
+        })
+    }
+    m.past = move next
+    .Some(move s)
+}
+
+priv fn read_detail(pid: u32, start_us: u64) -> Detail needs { Native } {
+    let raw: Vec<u8> = Vec.filled(4096, 0u8)
+    let n = Native.detail(pid, start_us, mut raw)
+    if n <= 0 { return Detail { pid } }
+    let end = std.num.min(n.to_u64(), raw.len())
+    let cut: u64 = 0
+    while cut < end && raw[cut] != 0 { cut += 1 }
+    let b: [u8] = raw.view_of()
+    Detail { pid, path: std.text.from_utf8_lossy(b[0..cut]), args: if cut + 1 < end { std.text.from_utf8_lossy(b[cut + 1..end]) } else { "" } }
+}
+
+/// Reads the machine away from the window's thread. A pace of 0 means paused.
+priv fn sampler(asks: std.sync.Channel<Ask>, news: std.sync.Channel<News>) needs { Native } {
+    let m = Meter.new()
+    let _ = m.read(1)
+    // A short first interval, so the window has real numbers almost at once.
+    let pace: u64 = 400_000_000
+    let set: u64 = 2_000_000_000
+    let slow: u32 = 1
+    let due = std.perf.now_ns() + pace
+    loop {
+        let now = std.perf.now_ns()
+        let wait: u64 = if set == 0 { 3_600_000_000_000 } else if due > now { due - now } else { 0 }
+        if wait > 0 {
+            match asks.recv_timeout(wait) {
+                .Ok(ask) => {
+                    match move ask {
+                        .Pace { ns, slow: s } => {
+                            // Coming back to a shorter pace must not wait out the longer one.
+                            if set != 0 && ns != 0 { due = std.num.min(due, now + std.num.min(ns, 400_000_000u64)) } else { due = now }
+                            set = ns
+                            slow = s
+                        }
+                        .Now => { if set != 0 { due = now } }
+                        .About { pid, start_us } => { let _ = news.try_send(.About(read_detail(pid, start_us))) }
+                    }
+                    continue()
+                }
+                .Err(e) => { if e is .Closed { return } }
+            }
+            if set == 0 { continue() }
+        }
+        if m.read(slow) is .Some(s) { let _ = news.try_send(.Reading(move s)) }
+        due = std.perf.now_ns() + set
+        continue()
+    }
+}
+
+/// Milliseconds to the next frame at 60 a second. Motion here is slow, and twice the frames
+/// on a 120 Hz screen cost twice the work. Input still gets its own frame at once.
+priv fn frame_wait(last: u64) -> u64 {
+    let spent = (std.perf.now_ns() - last) / 1_000_000
+    if spent >= 15 { 1 } else { 15 - spent }
+}
+
+/// Moves the keyboard where the model wants it.
+pub fn follow(mut app: App, mut cmds: ui.Cmds<Msg>) {
+    match app.focus {
+        .Keep => {}
+        .Search => cmds.focus(ui.key("root").child("left").child("tools").child("query"))
+        .List => cmds.focus(ui.Id.none())
+    }
+    app.focus = .Keep
+}
+
+/// Sends what the person confirmed. Helpers go after their app, or it would start them again.
+priv fn carry_out(mut app: App, o: Order) needs { Native } {
+    let result = Native.end(o.pid, o.start_us, if o.force { 1 } else { 0 })
+    if o.force && result < 2 && app.ending.with_helpers {
+        for h in app.ending.helpers { let _ = Native.end(h.0, h.1, 1) }
+    }
+    app.sent(result)
+}
+
+priv fn count_helpers(mut app: App) needs { Native } {
+    app.ending.counted = true
+    for p in app.snap.procs {
+        if Native.is_helper(app.ending.pid, app.ending.start_us, p.pid, p.start_us) != 0 { app.ending.helpers.push((p.pid, p.start_us)) }
+    }
+}
+
+priv fn window(asks: std.sync.Channel<Ask>, news: std.sync.Channel<News>) -> u8 needs { ui.WindowHost, Skin, Native } {
+    let (w, h) = (1240.0f32, 820.0f32)
+    Native.watch_launch()
+    let sh = ui.Window.open(w, h, "Pulse", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard { unified_toolbar: true, min_w_pt: 960.0, min_h_pt: 640.0 })
+    if !sh.is_open() { return 2 }
+    defer sh.close()
+    Native.set_dock_icon()
+    Native.lean_window()
+    Native.keep_window()
+    load_font(mut sh)
+    let app = App { w, h }
+    app.liquid = dress(sh)
+    let kept = [UNSET; 13]
+    for i in 0..PREFS.len { let key = std.bytes.of_str(PREFS[i]); kept[i] = Native.pref(key.view_of(), UNSET) }
+    app.restore(kept)
+    kept = app.prefs()
+    app.login = Native.login()
+    Native.quit_on_close(if app.settings.quit_on_close { 1 } else { 0 })
+    let scene = ui.Scene.open<Msg>(2048, w, h)
+    let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
+    let last = std.perf.now_ns()
+    let opened = last
+    let moving = true
+    let told: u64 = 1
+    let told_slow: u32 = 0
+    let asked: Option<u32> = .None
+    let used = last
+    let told_menu = false
+    let drawn = last
+    let paused = false
+    loop {
+        let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0, 32)
+        // Input ends the wait early. The rest only bounds how late a new reading shows.
+        let open = sh.poll_inputs_with(if moving { frame_wait(last) } else if app.resting != 0 && app.ending.stage == .Idle { 250 } else { 100 }, mut into, mut scene, mut app, ui.OutlineText {}, draw) { mut a, move msg, move cmds => a.act(msg); follow(mut a, mut cmds); move cmds }
+        if !open { return 0 }
+        let chosen = app.prefs()
+        for i in 0..PREFS.len {
+            if chosen[i] == kept[i] { continue }
+            kept[i] = chosen[i]
+            let key = std.bytes.of_str(PREFS[i])
+            Native.set_pref(key.view_of(), chosen[i])
+            Native.quit_on_close(if app.settings.quit_on_close { 1 } else { 0 })
+            told_menu = false
+        }
+        if app.set_login is .Some(on) { app.login = Native.set_login(if on { 1 } else { 0 }); app.set_login = .None; scene.invalidate() }
+        let seen = Native.window_visible() != 0
+        let state = Native.window_state()
+        let closed = (state & CLOSED) != 0
+        let opening = (state & OPENING) != 0
+        let untouched = Native.untouched_s().to_u64()
+        let was = app.resting
+        if opening || (!closed && (state & ACTIVE) != 0 && (untouched < LEFT_ALONE || app.settings.stay_live)) || (app.settings.stay_live && seen && !closed) { used = std.perf.now_ns(); app.resting = 0 }
+        else {
+            let away = if closed { untouched } else { (std.perf.now_ns() - used) / 1_000_000_000 }
+            app.resting = rest_pace(if closed { 0 } else if seen { PACES[app.pace] } else { COVERED }, away)
+        }
+        if app.resting != was { scene.invalidate(); if was == 0 { Native.relax() } }
+        // Pausing holds the window still. The menu bar goes on, or it would show an old figure.
+        // Resting, readings follow the menu bar, which only an untouched Mac slows down. The window redraws less often.
+        let pace = if app.paused && !closed { 0 } else if app.resting != 0 { bar_pace(BAR_PACES[app.settings.bar_pace], untouched) * 1_000_000_000 } else { PACES[app.pace] * 1_000_000_000 }
+        let slow: u32 = if !seen || closed { 0 } else if app.lens == .Network { 2 } else { 1 }
+        if pace != told || slow != told_slow { told = pace; told_slow = slow; let _ = asks.try_send(.Pace { ns: pace, slow }) }
+        if app.picked != asked {
+            asked = app.picked
+            if asked is .Some(pid) { if app.find(pid) is .Some(i) { let _ = asks.try_send(.About { pid, start_us: app.snap.procs[i].start_us }) } }
+        }
+        while news.try_recv() is .Ok(item) {
+            match move item { .Reading(s) => { app.take(move s); told_menu = false; if app.resting != 0 || app.settings.still { app.settle() } }, .About(d) => { app.detail = move d; scene.invalidate() } }
+            // Half a second early, or a redraw would often wait for one more reading.
+            if app.resting == 0 || std.perf.now_ns() - drawn + 500_000_000 >= app.resting * 1_000_000_000 { drawn = std.perf.now_ns(); scene.invalidate() }
+        }
+        let size = scene.vp()
+        app.w = size.w
+        app.h = size.h
+        let now = std.perf.now_ns()
+        if app.order is .Some(o) { carry_out(mut app, o); scene.invalidate() }
+        let stage = app.ending.stage
+        if stage == .Wait || stage == .Stuck {
+            app.watch(Native.alive(app.ending.pid, app.ending.start_us) != 0, ((now - last).to_f64() / 1.0e9).to_f32())
+            if app.ending.stage == .Stuck && !app.ending.counted { count_helpers(mut app) }
+            if app.ending.stage == .Idle { let _ = asks.try_send(.Now) }
+            if app.ending.stage != stage { scene.invalidate() }
+        }
+        if app.note != "" {
+            let fresh = app.note_age < 6.0
+            app.note_age += ((now - last).to_f64() / 1.0e9).to_f32()
+            if fresh && app.note_age >= 6.0 { scene.invalidate() }
+        }
+        let dt = std.num.min((now - last).to_f64() / 1.0e9, 0.05).to_f32()
+        last = now
+        moving = app.advance(dt)
+        if paused != app.paused { paused = app.paused; told_menu = false }
+        if !told_menu {
+            // Paused only says so while the window is there. Closed, the reading goes on.
+            let words = std.bytes.of_str(app.menu_text(app.paused && !closed))
+            Native.menu(words.view_of(), app.snap.system.pressure)
+            told_menu = true
+        }
+        if closed && !opening {
+            moving = false
+            continue()
+        }
+        let pid = Native.chosen()
+        if pid == SETTINGS { app.sheet = .Settings; scene.invalidate() } else if pid != 0 { app.sheet = .None; app.act(.Reveal(pid)); scene.invalidate() }
+        if opening {
+            told_menu = false
+            opened = now
+            scene.invalidate()
+        }
+        // A window that opens behind others still draws at first, or it would keep a half-made frame.
+        if !seen && !opening && now - opened > 3_000_000_000 { moving = false; continue() }
+        if moving { scene.invalidate() }
+        let kind = scene.step_host_with(app, mut sh, draw)
+        // Only scrolling asks for every refresh of the screen. The liquid is paced by `frame_wait`.
+        if !(kind is .Idle) { let _ = sh.present(mut scene, kind, scene.wants_frame()) }
+        if opening { Native.show_window() }
+        continue()
+    }
+}
+
+/// The owner tree as text, for a terminal and for checking the window against other tools.
+priv fn print_tree(query: str) -> u8 needs { Native, std.sys.Stdio, std.tasks.Tasks } {
+    let m = Meter.new()
+    let _ = m.read(1)
+    let _ = try { std.tasks.sleep(std.time.millis(1000))? } catch { std.tasks.Cancelled { .. } => return 1 }
+    let .Some(s) = m.read(1) else { std.sys.Stdio.eprintln("pulse: could not read the process table"); return 1 }
+    let app = App { query: query.clone() }
+    app.take(move s)
+    app.act(.OpenAll(true))
+    let out = "CPU ${percent_text(app.cpu * 100.0)}, memory ${size_text(app.used())} of ${size_text(app.snap.system.mem_total)}, ${app.snap.procs.len()} processes\n"
+    for i in 0..app.snap.loads.len() { out.push("${app.snap.kinds[i]} ${i + 1}: ${percent_text(app.snap.loads[i] * 100.0)}\n") }
+    for r in app.rows {
+        let p: view Proc = app.snap.procs[r.ix.to_u64()]
+        for _ in 0..r.depth { out.push("  ") }
+        let role = role_name(p.role)
+        out.push("${p.name}${if role == "" { "" } else { " [$role]" }}  pid ${p.pid}  parent ${p.ppid}  owner ${p.resp}  cpu ${percent_text(r.cpu)}  mem ${size_text(r.mem)}\n")
+    }
+    try { std.sys.Stdio.write_out(out)?; 0 } catch { std.sys.IoError { .. } => 1 }
+}

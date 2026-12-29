@@ -1,0 +1,146 @@
+/// What people can choose, and the Vim keys. No drawing and no system calls here.
+namespace pulse
+
+/// The right side shows one of these in place of the vitals.
+@derive(Copy, Eq) pub enum Sheet { None, Settings, Keys }
+
+@derive(Copy, Eq) pub enum Choice { QuitOnClose, StayLive, Still }
+
+/// Figures beside the pressure dot in the menu bar.
+@derive(Copy, Eq) pub enum Bar { Both, Cpu, Memory, Dot }
+
+/// Seconds between menu bar readings that can be chosen.
+pub const BAR_PACES: [u64; 4] = [2, 5, 10, 30]
+priv const BARS: [Bar; 4] = [Bar.Both, Bar.Cpu, Bar.Memory, Bar.Dot]
+
+pub fn Bar.index(b: Bar) -> u64 { match b { .Both => 0, .Cpu => 1, .Memory => 2, .Dot => 3 } }
+
+/// An empty store means these defaults.
+@derive(Copy, Eq) pub struct Settings {
+    pub quit_on_close: bool = false
+    pub bar: Bar = .Both
+    /// Index into BAR_PACES.
+    pub bar_pace: u64 = 1
+    /// Keeps the full pace and motion while another app is in use.
+    pub stay_live: bool = false
+    /// The liquid jumps to its level.
+    pub still: bool = false
+}
+
+/// Names in the store, in the order of `App.prefs`.
+pub const PREFS: [str; 13] = ["quitOnClose", "menuShows", "stayLive", "still", "pace", "shape", "lens", "sortCpu", "sortMemory", "sortDisk", "sortNetwork", "sortBattery", "menuPace"]
+pub const UNSET: i32 = -1
+
+priv const SORTS: [Sort; 8] = [Sort.Cpu, Sort.Memory, Sort.Name, Sort.Read, Sort.Write, Sort.Down, Sort.Up, Sort.Power]
+priv const LENSES: [Lens; 5] = [Lens.Cpu, Lens.Memory, Lens.Disk, Lens.Network, Lens.Battery]
+priv const SHAPES: [Shape; 3] = [Shape.Owner, Shape.Launch, Shape.Flat]
+
+priv fn sort_ix(s: Sort) -> i32 { for i in 0..SORTS.len { if SORTS[i] == s { return i.to_i32() } }; 0 }
+priv fn shape_ix(s: Shape) -> u64 { match s { .Owner => 0, .Launch => 1, .Flat => 2 } }
+priv fn flag(on: bool) -> i32 { if on { 1 } else { 0 } }
+
+/// The sorts a lens has columns for.
+priv fn sorts_of(l: Lens) -> Vec<Sort> {
+    match l {
+        .Disk => [Sort.Read, Sort.Write, Sort.Cpu, Sort.Memory, Sort.Name]
+        .Network => [Sort.Down, Sort.Up, Sort.Cpu, Sort.Memory, Sort.Name]
+        .Battery => [Sort.Power, Sort.Cpu, Sort.Memory, Sort.Name]
+        _ => [Sort.Cpu, Sort.Memory, Sort.Name]
+    }
+}
+
+/// Everything worth keeping for the next start.
+pub fn App.prefs(a: App) -> [i32; 13] {
+    let s = a.settings
+    let out = [flag(s.quit_on_close), s.bar.index().to_i32(), flag(s.stay_live), flag(s.still), a.pace.to_i32(), shape_ix(a.shape).to_i32(), a.lens.index().to_i32(), 0, 0, 0, 0, 0, s.bar_pace.to_i32()]
+    for i in 0..LENSES.len { out[7 + i] = sort_ix(a.sorts[i]) }
+    out
+}
+
+/// Takes stored values over. Anything missing or out of range keeps its default.
+pub fn App.restore(mut a: App, p: [i32; 13]) {
+    a.settings = Settings { quit_on_close: p[0] == 1, stay_live: p[2] == 1, still: p[3] == 1 }
+    if p[1] >= 0 && p[1] < 4 { a.settings.bar = BARS[p[1].to_u64()] }
+    if p[12] >= 0 && p[12] < 4 { a.settings.bar_pace = p[12].to_u64() }
+    if p[4] >= 0 && p[4] < PACES.len.to_i32() { a.pace = p[4].to_u64() }
+    if p[5] >= 0 && p[5] < 3 { a.shape = SHAPES[p[5].to_u64()] }
+    for i in 0..LENSES.len {
+        let at = p[7 + i]
+        if at < 0 || at >= SORTS.len.to_i32() { continue }
+        for s in sorts_of(LENSES[i]) { if s == SORTS[at.to_u64()] { a.sorts[i] = s } }
+    }
+    if p[6] >= 0 && p[6] < 5 { a.lens = LENSES[p[6].to_u64()] }
+    a.sort = a.sorts[a.lens.index()]
+}
+
+pub fn App.choose(mut a: App, c: Choice, on: bool) {
+    match c {
+        .QuitOnClose => a.settings.quit_on_close = on
+        .StayLive => a.settings.stay_live = on
+        .Still => { a.settings.still = on; if on { a.settle() } }
+    }
+}
+
+// ---- Vim, the basics ----
+
+/// Ctrl+D and Ctrl+U come as `Msg.Page`.
+pub const VIM_KEYS: str = "jkhlgGEd/?yn"
+
+fn App.place(a: App) -> Option<u64> {
+    let .Some(pid) = a.picked else { return .None }
+    for i in 0..a.rows.len() { if a.rows[i].pid == pid { return .Some(i) } }
+    .None
+}
+
+fn App.go(mut a: App, row: u64) {
+    if a.rows.is_empty() { return }
+    a.pick(a.rows[std.num.min(row, a.rows.len() - 1)].pid)
+    a.show_picked()
+}
+
+/// Moves by a part of the visible list.
+pub fn App.page(mut a: App, by: f32) {
+    a.pending = 0
+    let rows = std.num.max((a.visible() * by.abs()).to_i32(), 1)
+    a.step(if by < 0.0 { -rows } else { rows })
+    a.show_picked()
+}
+
+/// One typed character. Nothing here can end a process: `dd` only asks, and `y` answers the
+/// polite question. Force has no key.
+pub fn App.vim(mut a: App, ch: u32) {
+    let first = a.pending
+    a.pending = 0
+    // A question on screen is answered first.
+    if a.asking() {
+        if ch == 'y' { if a.ending.stage == .Ask { a.act(.EndNow(false)) } } else if ch == 'n' { a.act(.EndCancel) }
+        return
+    }
+    if first == 0 && (ch == 'g' || ch == 'd') { a.pending = ch; return }
+    let at = a.place()
+    if first == 'g' && ch == 'g' { a.go(0); return }
+    if first == 'd' && ch == 'd' {
+        let .Some(i) = at else { return }
+        let r = a.rows[i]
+        // In the row, like a click on its ×. A row without × says why nothing happens.
+        if a.snap.procs[r.ix.to_u64()].can_end != 0 { a.say("${a.snap.procs[r.ix.to_u64()].name} cannot be ended from here") } else { a.act(.EndRow(r.pid)); a.show_picked() }
+        return
+    }
+    match ch {
+        'j' => { a.step(1); a.show_picked() }
+        'k' => { a.step(-1); a.show_picked() }
+        'G' => a.go(a.rows.len())
+        'l' => if at is .Some(i) { let r = a.rows[i]; if r.kids > 0 { if r.open { a.go(i + 1) } else { a.act(.Toggle(r.pid)) } } }
+        'h' => if at is .Some(i) {
+            let r = a.rows[i]
+            if r.kids > 0 && r.open { a.act(.Toggle(r.pid)); return }
+            // To the row this one hangs under.
+            let up = i
+            while up > 0 { up -= 1; if a.rows[up].depth < r.depth { a.go(up); return } }
+        }
+        'E' => if a.shape != .Flat { a.act(.OpenAll(!a.any_open())) }
+        '/' => a.focus = .Search
+        '?' => a.act(.Sheet(.Keys))
+        _ => {}
+    }
+}

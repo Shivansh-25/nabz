@@ -1,0 +1,117 @@
+/// The readings, as the native sampler (native/pulse.h) lays them out. Read only by design.
+namespace pulse
+
+pub const MEASURED: u32 = 1
+pub const APP: u32 = 2
+pub const ZOMBIE: u32 = 4
+pub const COARSE: u32 = 8
+pub const DISK: u32 = 16
+pub const NET: u32 = 32
+
+/// Bits of `Native.window_state`.
+pub const ACTIVE: u32 = 1
+pub const CLOSED: u32 = 2
+pub const OPENING: u32 = 4
+
+pub const MAX_CORES: u64 = 64
+pub const MAX_PROCS: u64 = 8192
+
+@derive(Copy) @repr(C)
+pub struct RawProc {
+    pid: u32, ppid: u32, resp: u32, uid: u32
+    start_us: u64, cpu_ns: u64, cpu_at_ns: u64, mem: u64
+    threads: u32, flags: u32, role: u32, name_len: u32
+    name: [u8; 64]
+    disk_read: u64, disk_write: u64, energy_nj: u64, net_in: u64, net_out: u64
+}
+
+@derive(Copy) @repr(C)
+pub struct System {
+    at_ns: u64 = 0
+    mem_total: u64 = 0, mem_app: u64 = 0, mem_wired: u64 = 0, mem_compressed: u64 = 0, mem_cached: u64 = 0, mem_free: u64 = 0, swap_used: u64 = 0, swap_total: u64 = 0
+    pressure: u32 = 0
+    cores: u32 = 0
+    load1: f32 = 0.0, load5: f32 = 0.0, load15: f32 = 0.0
+    /// Percent of memory macOS can still hand out. 0 when unknown.
+    available: u32 = 0
+    disk_read: u64 = 0, disk_write: u64 = 0, net_in: u64 = 0, net_out: u64 = 0, net_at_ns: u64 = 0, disk_free: u64 = 0, disk_total: u64 = 0
+    /// Leaving the battery, below 0 while it charges.
+    watts: f32 = 0.0
+    /// 0 no battery, 1 on battery, 2 plugged in, 3 charging.
+    battery: u32 = 0
+    charge: u32 = 0, minutes: i32 = -1, cycles: u32 = 0, pad: u32 = 0
+}
+
+@derive(Copy) @repr(C)
+pub struct RawCore { busy: u64 = 0, total: u64 = 0, level: u32 = 0, kind: [u8; 12] = [0u8; 12] }
+
+pub shareable extern service Native {
+    fn sample(mut sys: System, mut cores: [RawCore], mut procs: [RawProc], slow: u32) -> i32 = "pulse_sample"
+    fn detail(pid: u32, start_us: u64, mut out: [u8]) -> i32 = "pulse_detail"
+    fn window_visible() -> u32 = "pulse_window_visible"
+    fn set_dock_icon() = "pulse_set_dock_icon"
+    fn lean_window() = "pulse_lean_window"
+    fn keep_window() = "pulse_keep_window"
+    fn window_state() -> u32 = "pulse_window_state"
+    fn show_window() = "pulse_show_window"
+    fn chosen() -> u32 = "pulse_chosen"
+    fn untouched_s() -> u32 = "pulse_untouched_s"
+    fn relax() = "pulse_relax"
+    /// Stored for this app only. `fallback` when nothing is stored.
+    fn pref(key: [u8], fallback: i32) -> i32 = "pulse_pref"
+    fn set_pref(key: [u8], value: i32) = "pulse_set_pref"
+    /// As `App.login`.
+    fn login() -> u32 = "pulse_login"
+    fn set_login(on: u32) -> u32 = "pulse_set_login"
+    fn watch_launch() = "pulse_watch_launch"
+    fn quit_on_close(on: u32) = "pulse_quit_on_close"
+    fn menu(text: [u8], pressure: u32) = "pulse_menu"
+    fn can_end(pid: u32, start_us: u64) -> u32 = "pulse_can_end"
+    /// The one call that acts on another process. native/end.m lists what it refuses.
+    fn end(pid: u32, start_us: u64, force: u32) -> u32 = "pulse_end"
+    /// Whether `pid` runs from inside the bundle of the app `app`.
+    fn is_helper(app: u32, app_start_us: u64, pid: u32, start_us: u64) -> u32 = "pulse_is_helper"
+    fn alive(pid: u32, start_us: u64) -> u32 = "pulse_alive"
+}
+
+/// Per second, in this order: bytes read, written, received and sent, then watts of CPU power.
+/// Below 0 means macOS does not say, which is not the same as none.
+pub const READ: u64 = 0
+pub const WRITE: u64 = 1
+pub const DOWN: u64 = 2
+pub const UP: u64 = 3
+pub const POWER: u64 = 4
+pub const FLOWS: u64 = 5
+pub const UNKNOWN: f32 = -1.0
+
+/// One process with its rate. `cpu` is percent of one core, so a busy 4-thread process reads 400.
+pub struct Proc {
+    pub pid: u32
+    pub ppid: u32 = 0
+    pub resp: u32 = 0
+    pub uid: u32 = 0
+    pub start_us: u64 = 0
+    pub cpu: f32 = 0.0
+    pub mem: u64 = 0
+    pub flow: [f32; 5] = [-1.0f32; 5]
+    pub threads: u32 = 0
+    pub flags: u32 = 0
+    pub role: u32 = 0
+    /// Why it cannot be ended, as PULSE_CANNOT_*. 0 when it can. Checked again before any signal.
+    pub can_end: u32 = 0
+    pub name: str = ""
+}
+
+pub struct Snapshot {
+    pub system: System = System {}
+    /// Load per core, 0 to 1, in display order: fastest level first.
+    pub loads: Vec<f32> = []
+    pub kinds: Vec<str> = []
+    pub procs: Vec<Proc> = []
+    /// The whole machine, in the order of `Proc.flow`. Power is what the battery gives or takes.
+    pub flow: [f32; 5] = [0.0f32; 5]
+}
+
+pub fn role_name(role: u32) -> str {
+    match role { 1 => "Tab", 2 => "GPU", 3 => "Network", 4 => "Storage", 5 => "Audio", 6 => "Video", 7 => "Utility", 8 => "Extension", 9 => "Crash reporter", 10 => "Service", _ => "" }
+}

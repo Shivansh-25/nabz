@@ -1,0 +1,350 @@
+namespace pulse
+
+priv fn proc(pid: u32, ppid: u32, resp: u32, name: str, cpu: f32 = 0.0, mem: u64 = 0, role: u32 = 0) -> Proc {
+    Proc { pid, ppid, resp, name: name.clone(), cpu, mem, role }
+}
+
+priv fn everything(procs: [Proc]) -> std.Set<u32> {
+    let s: std.Set<u32> = std.Set.new()
+    for p in procs { let _ = s.insert(p.pid) }
+    s
+}
+
+priv fn opened(pids: [u32]) -> std.Set<u32> {
+    let s: std.Set<u32> = std.Set.new()
+    for p in pids { let _ = s.insert(p) }
+    s
+}
+
+/// One token per row: depth dots, then the pid. Faint rows end in "~".
+priv fn outline(rows: Vec<Row>) -> str {
+    let out: str = ""
+    for r in rows {
+        if !out.is_empty() { out.push(" ") }
+        for _ in 0..r.depth.to_u64() { out.push(".") }
+        out.push("${r.pid}")
+        if r.faint { out.push("~") }
+    }
+    out
+}
+
+priv fn show(procs: [Proc], shape: Shape, sort: Sort, open: std.Set<u32>, query: str) -> str {
+    outline(build(procs, shape, sort, open, query, []))
+}
+
+priv fn chain(procs: [Proc], shape: Shape, pid: u32) -> str {
+    let out: str = ""
+    for p in lineage(procs, shape, pid) { out.push("${p};") }
+    out
+}
+
+priv fn row_of(rows: Vec<Row>, pid: u32) -> Row {
+    for r in rows { if r.pid == pid { return r } }
+    Row { ix: 0, pid: 0 }
+}
+
+/// launchd, an app with renderers and an XPC helper, a terminal with a CLI child, a plain daemon.
+priv fn mac() -> Vec<Proc> {
+    [
+        proc(1, 0, 1, "launchd", 1.0, 10),
+        proc(100, 1, 100, "Ardia", 5.0, 500),
+        proc(101, 100, 100, "Ardia Helper", 20.0, 300, 1),
+        proc(102, 100, 100, "Ardia Helper", 2.0, 100, 2),
+        proc(103, 1, 100, "MTLCompilerService", 3.0, 50, 10),
+        proc(200, 1, 200, "Terminal", 0.5, 80),
+        proc(201, 200, 100, "claude", 40.0, 900),
+        proc(300, 1, 0, "mds", 7.0, 20),
+    ]
+}
+
+test "owner: helpers go to the responsible app, real parents win, launchd has no children" {
+    let p = mac()
+    assert show(p, .Owner, .Cpu, everything(p), "") == "200 .201 100 .101 .103 .102 300 1"
+    let rows = build(p, .Owner, .Cpu, everything(p), "", [])
+    let app = row_of(rows, 100)
+    assert app.kids == 3 && app.below == 3 && app.cpu == 30.0 && app.mem == 950 && app.open
+    let launchd = row_of(rows, 1)
+    assert launchd.kids == 0 && launchd.below == 0 && !launchd.open
+    assert row_of(rows, 201).depth == 1
+    assert p[row_of(rows, 103).ix.to_u64()].pid == 103
+}
+
+test "owner: a gone parent falls back to resp, else a root" {
+    let p: Vec<Proc> = [proc(10, 1, 10, "app"), proc(11, 999, 10, "orphan"), proc(12, 999, 0, "lost"), proc(13, 1, 1, "d"), proc(14, 1, 14, "self"), proc(15, 1, 888, "gone resp"), proc(16, 16, 10, "own parent")]
+    assert show(p, .Owner, .Name, everything(p), "") == "10 .11 .16 13 15 12 14"
+}
+
+test "launch keeps the kernel chain" {
+    let p = mac()
+    assert show(p, .Launch, .Name, everything(p), "") == "1 .100 ..101 ..102 .300 .103 .200 ..201"
+    let top = row_of(build(p, .Launch, .Cpu, everything(p), "", []), 1)
+    assert top.below == 7 && top.kids == 4 && top.mem == 1960
+    let lone: Vec<Proc> = [proc(0, 0, 0, "kernel"), proc(1, 0, 0, "launchd"), proc(5, 4, 0, "orphan"), proc(6, 6, 0, "loop")]
+    assert show(lone, .Launch, .Cpu, everything(lone), "") == "0 1 5 6"
+}
+
+test "flat has no nesting and self figures" {
+    let p = mac()
+    assert show(p, .Flat, .Memory, everything(p), "") == "201 100 101 102 200 103 300 1"
+    let app = row_of(build(p, .Flat, .Cpu, everything(p), "", []), 100)
+    assert app.depth == 0 && app.kids == 0 && app.below == 0 && app.cpu == 5.0 && app.mem == 500 && !app.open
+}
+
+test "only roots and children of open rows are emitted" {
+    let p = mac()
+    assert show(p, .Owner, .Cpu, std.Set.new(), "") == "200 100 300 1"
+    assert show(p, .Owner, .Cpu, opened([100u32, 1u32]), "") == "200 100 .101 .103 .102 300 1"
+    // Open below a closed row stays hidden.
+    assert show(p, .Launch, .Cpu, opened([100u32]), "") == "1"
+}
+
+test "sorting: subtree totals, case-insensitive names, pid ties, NaN" {
+    let nan: f32 = std.f32.from_bits(2143289344u32)
+    let p: Vec<Proc> = [proc(9, 1, 0, "beta", nan, 5), proc(3, 1, 0, "Alpha", 1.0, 5), proc(7, 1, 0, "alpha", 1.0, 9), proc(2, 1, 0, "Gamma", 0.0, 1)]
+    assert show(p, .Owner, .Cpu, everything(p), "") == "3 7 2 9"
+    assert show(p, .Owner, .Memory, everything(p), "") == "7 3 9 2"
+    assert show(p, .Owner, .Name, everything(p), "") == "3 7 9 2"
+}
+
+test "resp and ppid cycles are broken without losing a process" {
+    // 20 answers to 22, whose parent chain leads back to 20.
+    let p: Vec<Proc> = [proc(20, 1, 22, "a"), proc(21, 20, 0, "b"), proc(22, 21, 0, "c")]
+    assert show(p, .Owner, .Cpu, everything(p), "") == "20 .21 ..22"
+    assert chain(p, .Owner, 22) == "20;21;22;"
+    // Two helpers answering for each other: the lower pid's edge goes.
+    let q: Vec<Proc> = [proc(31, 1, 30, "y"), proc(30, 1, 31, "x"), proc(32, 31, 0, "z")]
+    assert show(q, .Owner, .Cpu, everything(q), "") == "30 .31 ..32"
+    // Malformed kernel chain.
+    let k: Vec<Proc> = [proc(40, 42, 0, "a"), proc(41, 40, 0, "b"), proc(42, 41, 0, "c"), proc(43, 41, 0, "d")]
+    assert show(k, .Launch, .Cpu, everything(k), "") == "40 .41 ..42 ..43"
+    assert chain(k, .Launch, 43) == "40;41;43;"
+}
+
+test "random process tables: each appears once, root totals add up" {
+    let seed: u64 = 12345
+    for round in 0..300u64 {
+        let p: Vec<Proc> = []
+        let n = 2 + round % 40
+        for i in 0..n {
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            let ppid = ((seed / 7) % (n + 4)).to_u32()
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            let resp = ((seed / 11) % (n + 4)).to_u32()
+            p.push(proc((i + 1).to_u32(), if seed % 3 == 0 { 1u32 } else { ppid }, resp, "p", (seed % 50).to_u32().to_f32(), seed % 1000))
+        }
+        let all = everything(p)
+        for shape in [Shape.Owner, Shape.Launch, Shape.Flat] {
+            let rows = build(p, shape, .Cpu, all, "", [])
+            assert rows.len() == n
+            let seen: std.Set<u32> = std.Set.new()
+            let cpu: f32 = 0.0
+            let mem: u64 = 0
+            let below: u64 = 0
+            for r in rows {
+                assert seen.insert(r.pid)
+                if r.depth == 0 { cpu += r.cpu; mem += r.mem; below += r.below.to_u64() + 1 }
+            }
+            let want_cpu: f32 = 0.0
+            let want_mem: u64 = 0
+            for x in p { want_cpu += x.cpu; want_mem += x.mem }
+            assert cpu == want_cpu && mem == want_mem && below == n
+            for x in p {
+                let line = lineage(p, shape, x.pid)
+                assert line.len() >= 1 && line.len() <= n && line[line.len() - 1] == x.pid
+                assert row_of(rows, x.pid).depth.to_u64() == line.len() - 1
+            }
+        }
+    }
+}
+
+test "lineage runs from the root to the process" {
+    let p = mac()
+    assert chain(p, .Owner, 103) == "100;103;"
+    assert chain(p, .Launch, 103) == "1;103;"
+    assert chain(p, .Flat, 103) == "103;"
+    assert chain(p, .Owner, 4242) == ""
+}
+
+test "a chain of 5000 does not overflow" {
+    let p: Vec<Proc> = []
+    for i in 0..5000u32 { p.push(proc(i + 2, i + 1, 0, "n", 1.0, 1)) }
+    let rows = build(p, .Owner, .Cpu, everything(p), "", [])
+    assert rows.len() == 5000 && rows[0].below == 4999 && rows[0].mem == 5000 && rows[4999].depth == 4999
+    assert lineage(p, .Owner, 5001).len() == 5000
+    assert build(p, .Owner, .Cpu, std.Set.new(), "5001", []).len() == 5000
+}
+
+test "held order: survivors keep their place, newcomers follow in sort order" {
+    let p = mac()
+    let first = build(p, .Owner, .Cpu, everything(p), "", [])
+    let q = mac()
+    q[1].cpu = 0.0
+    q[7].cpu = 99.0
+    q[3].cpu = 80.0
+    q.push(proc(400, 1, 0, "new small", 1.0, 1))
+    q.push(proc(401, 1, 0, "new big", 500.0, 1))
+    q.push(proc(104, 100, 0, "new child", 900.0, 1))
+    assert outline(build(q, .Owner, .Cpu, everything(q), "", first)) == "200 .201 100 .101 .103 .102 .104 300 1 401 400"
+    assert show(q, .Owner, .Cpu, everything(q), "") == "100 .104 .102 .101 .103 401 300 200 .201 1 400"
+}
+
+test "search shows matches with their ancestors" {
+    let p = mac()
+    assert show(p, .Owner, .Cpu, std.Set.new(), "  mtlcomp ") == "100~ .103"
+    assert show(p, .Launch, .Cpu, std.Set.new(), "MTL") == "1~ .103"
+    // Role name, then an exact pid.
+    assert show(p, .Owner, .Cpu, std.Set.new(), "gpu") == "100~ .102"
+    assert show(p, .Owner, .Cpu, std.Set.new(), "201") == "200~ .201"
+    assert show(p, .Owner, .Cpu, std.Set.new(), "20") == ""
+    // Below a match children need the match to be open.
+    assert show(p, .Owner, .Cpu, std.Set.new(), "terminal") == "200"
+    assert show(p, .Owner, .Cpu, opened([200u32]), "terminal") == "200 .201~"
+    // A matching ancestor of matches is not faint, and unrelated siblings stay hidden until opened.
+    assert show(p, .Owner, .Cpu, std.Set.new(), "ardia") == "100 .101 .102"
+    assert show(p, .Owner, .Cpu, opened([100u32]), "ardia") == "100 .101 .103~ .102"
+    assert show(p, .Flat, .Cpu, everything(p), "ardia") == "101 100 102"
+    let rows = build(p, .Owner, .Cpu, std.Set.new(), "mtl", [])
+    assert rows[0].open && rows[0].faint && rows[0].below == 3 && rows[0].cpu == 30.0
+}
+
+test "rates add up, and unknown stays apart from none" {
+    let p: Vec<Proc> = [proc(10, 1, 10, "app"), proc(11, 10, 10, "helper"), proc(12, 10, 10, "root helper"), proc(20, 1, 20, "daemon"), proc(30, 1, 30, "quiet")]
+    p[0].flow = [5.0f32, 0.0, -1.0, 0.0, 0.0]
+    p[1].flow = [7.0f32, 2.0, -1.0, 9.0, 0.0]
+    p[4].flow = [0.0f32, 0.0, 0.0, 0.0, 0.0]
+    let rows = build(p, .Owner, .Read, std.Set.new(), "", [])
+    // Unknown comes after a known nothing.
+    assert outline(rows) == "10 30 20"
+    assert rows[0].flow[READ] == 12.0 && rows[0].flow[WRITE] == 2.0 && rows[0].flow[UP] == 9.0
+    assert rows[0].flow[DOWN] < 0.0 && rows[2].flow[READ] < 0.0
+    assert rows[0].amount(.Read) == 12.0
+}
+
+test "scales step 1-2-5 and always hold the reading" {
+    assert ceiling([], 1.0e5) == 1.0e5
+    assert ceiling([99_000.0f32], 1.0e5) == 1.0e5
+    assert ceiling([100_001.0f32], 1.0e5) == 2.0e5
+    assert ceiling([3.0e6f32, 1.0], 1.0e5) == 5.0e6
+    assert ceiling([7.0f32], 5.0) == 10.0
+}
+
+test "ending asks first, forces only after a polite try, and reports" {
+    let a = App {}
+    let first = Snapshot {}
+    first.procs.push(Proc { pid: 50, ppid: 1, resp: 50, start_us: 10, name: "Editor", flags: MEASURED | APP })
+    a.take(move first)
+    a.act(.Pick(50))
+    a.act(.End)
+    assert a.ending.stage == .Ask && a.order.is_none()
+    // Force is not on offer yet, whoever asks for it.
+    a.act(.EndNow(true))
+    assert a.order.is_none()
+    a.act(.EndNow(false))
+    let .Some(o) = a.order else { assert false; return }
+    assert o.pid == 50 && o.start_us == 10 && !o.force
+    a.sent(0)
+    a.watch(true, 1.0)
+    assert a.ending.stage == .Wait && a.ending.helpers.is_empty()
+    a.watch(true, 2.5)
+    assert a.ending.stage == .Stuck && !a.ending.with_helpers
+    a.act(.EndHelpers)
+    assert a.ending.with_helpers
+    a.act(.EndHelpers)
+    assert !a.ending.with_helpers && a.order is .None
+    a.act(.EndNow(true))
+    assert a.order is .Some(f) && f.force
+    a.sent(0)
+    a.watch(false, 0.1)
+    assert a.ending.stage == .Idle && a.note == "Editor has ended"
+    // The same program under a new pid came back by itself.
+    let again = Snapshot {}
+    again.procs.push(Proc { pid: 77, ppid: 1, resp: 77, start_us: 99, name: "Editor", flags: MEASURED | APP })
+    a.take(move again)
+    assert a.note == "Editor was started again (PID 77)"
+}
+
+test "picking another process drops the question" {
+    let a = App {}
+    let s = Snapshot {}
+    for pid in 50..52u32 { s.procs.push(Proc { pid, ppid: 1, resp: pid, start_us: 10, name: "p$pid", flags: MEASURED }) }
+    a.take(move s)
+    a.act(.Pick(50))
+    a.act(.End)
+    a.act(.Pick(51))
+    assert a.ending.stage == .Idle
+    a.snap.procs[1].can_end = 2
+    a.act(.End)
+    a.act(.EndRow(51))
+    assert a.ending.stage == .Idle
+}
+
+test "asked in the row: answered there, then the panel takes over" {
+    let a = App {}
+    let s = Snapshot {}
+    for pid in 50..52u32 { s.procs.push(Proc { pid, ppid: 1, resp: pid, start_us: 10, name: "p$pid", flags: MEASURED }) }
+    a.take(move s)
+    a.act(.EndRow(50))
+    assert a.ending.stage == .Ask && a.ending.in_row && a.picked.is_none() && a.order.is_none()
+    a.act(.EndRow(51))
+    assert a.ending.pid == 51 && a.order.is_none()
+    a.act(.EndNow(false))
+    a.sent(0)
+    // One at a time: a second question must not lose sight of the first process.
+    a.act(.EndRow(50))
+    assert a.ending.pid == 51
+    a.watch(true, 3.5)
+    assert a.ending.stage == .Stuck && !a.ending.in_row && a.picked == .Some(51)
+    a.act(.EndRow(50))
+    a.take(Snapshot {})
+    assert a.ending.stage == .Idle
+}
+
+test "each lens keeps its own sort" {
+    let a = App {}
+    a.act(.Look(.Disk))
+    assert a.sort == .Read
+    a.act(.SortBy(.Write))
+    a.act(.Look(.Cpu))
+    assert a.sort == .Cpu
+    a.act(.Look(.Disk))
+    assert a.sort == .Write
+}
+
+test "a trickle is not nothing" {
+    assert pulse.rate_text(0.0) == "0 KB" && pulse.rate_text(120.0) == "<1 KB" && pulse.rate_text(1400.0) == "1 KB"
+}
+
+test "unused: slower and slower, never faster than chosen" {
+    assert rest_pace(1, 0) == 5 && rest_pace(1, 59) == 5
+    assert rest_pace(2, 60) == 10 && rest_pace(5, 599) == 10
+    assert rest_pace(5, 600) == 30 && rest_pace(10, 0) == 10
+}
+
+test "the menu bar keeps its pace until nobody touches the Mac" {
+    assert bar_pace(2, 0) == 2 && bar_pace(2, 59) == 2 && bar_pace(2, 60) == 10
+    assert bar_pace(30, 60) == 30 && bar_pace(5, 600) == 30
+}
+
+test "a resting window has nothing left to move" {
+    let a = App {}
+    a.take(Snapshot { loads: [0.9, 0.1], kinds: ["", ""], system: System { mem_total: 100, mem_app: 60, available: 30 } })
+    assert a.advance(0.016)
+    a.settle()
+    assert !a.advance(0.016) && a.vessels[0].level == 0.9
+}
+
+test "the menu bar names the busiest apps, helpers included" {
+    let a = App {}
+    assert a.menu_text(false) == "–"
+    let kid = Proc { pid: 21, ppid: 1, resp: 20, cpu: 50.0, name: "Helper", flags: MEASURED }
+    a.take(Snapshot { loads: [0.5], kinds: [""], system: System { mem_total: 4 << 30, mem_app: 3 << 30, pressure: 2 }, procs: [Proc { pid: 1, resp: 1, name: "launchd", flags: MEASURED }, Proc { pid: 20, ppid: 1, resp: 20, cpu: 1.0, mem: 1 << 30, name: "Browser", flags: MEASURED | APP }, move kid, Proc { pid: 30, ppid: 1, resp: 30, cpu: 9.0, mem: 2 << 30, name: "Editor", flags: MEASURED | APP }] })
+    let t = a.menu_text(false)
+    assert std.text.contains(t, "\nCPU\t50%\t500\t\n20\tBrowser\t51.0%\n30\tEditor\t9.0%")
+    // Memory has its own three, biggest first.
+    assert std.text.contains(t, "\nMemory\t3.0 of 4 GB\t750\tPressure is high\n30\tEditor\t2.0 GB\n20\tBrowser\t1.0 GB")
+    assert std.text.starts_with(t, "50%  3.0 GB\n")
+    a.act(.Bar(.Memory))
+    assert std.text.starts_with(a.menu_text(false), "3.0 GB\n") && std.text.starts_with(a.menu_text(true), "Paused\n")
+    a.act(.Bar(.Dot))
+    assert std.text.starts_with(a.menu_text(true), "\nCPU")
+}

@@ -1,0 +1,437 @@
+/// What the window shows and how it reacts. No drawing and no system calls here.
+namespace pulse
+
+pub const PANEL_W: f32 = 340.0
+pub const PAD: f32 = 16.0
+pub const TOP_H: f32 = 52.0
+pub const FOOT_H: f32 = 36.0
+pub const HISTORY: u64 = 90
+pub const PACES: [u64; 3] = [1, 2, 5]
+
+/// Seconds between menu bar readings: what was chosen, less often once nobody has touched the Mac for `away` seconds.
+pub fn bar_pace(chosen: u64, away: u64) -> u64 { std.num.max(chosen, if away < 60 { 0 } else if away < 600 { 10 } else { 30 }) }
+
+/// Seconds between redraws of the window after `away` seconds without use. Never faster than what was chosen.
+pub fn rest_pace(chosen: u64, away: u64) -> u64 { std.num.max(chosen, if away < 60 { 5 } else if away < 600 { 10 } else { 30 }) }
+
+@derive(Eq) pub enum Msg {
+    Look(Lens), Shape(Shape), SortBy(Sort), Search(str), ClearSearch
+    /// Opens or closes the children of a pid.
+    Toggle(u32), OpenAll(bool)
+    Pick(u32), Unpick, Step(i32), Reveal(u32)
+    Pace(u64), Pause
+    /// Absolute offset of the list, already clamped.
+    Scroll(f32)
+    /// The pointer is over the list: hold the order so rows do not move under it.
+    Hold(bool)
+    /// Asks whether to end the picked process, takes the question back, or answers it. True forces.
+    End, EndCancel, EndNow(bool), EndHelpers
+    /// Asks the same, in the row of a pid.
+    EndRow(u32)
+    /// Stirs the liquid of core `ix` at `x`, 0 to 1 across it.
+    Stir { ix: u64, x: f32 }
+    Sheet(Sheet), Choose(Choice, bool), Login(bool), Bar(Bar), BarPace(u64)
+    /// A character for the Vim keys, and a jump by a part of the visible list.
+    Vim(u32), Page(f32)
+    /// Leaves the search field and keeps what it found.
+    LeaveSearch
+}
+
+/// The liquid in one core's vessel. Same fields as the shader's channels.
+@derive(Copy) pub struct Vessel {
+    pub goal: f32 = 0.0
+    pub level: f32 = 0.0
+    pub speed: f32 = 0.0
+    pub stir: f32 = 0.0
+    pub contact: f32 = 0.5
+}
+
+/// What the panel shows large, and which columns the list adds.
+@derive(Copy, Eq) pub enum Lens { Cpu, Memory, Disk, Network, Battery }
+
+pub fn Lens.index(l: Lens) -> u64 { match l { .Cpu => 0, .Memory => 1, .Disk => 2, .Network => 3, .Battery => 4 } }
+
+@derive(Copy, Eq) pub enum Stage { Idle, Ask, Sent, Wait, Stuck, Failed }
+
+/// A process the person is ending, by pid and start time, since pids are reused.
+pub struct Ending {
+    pub stage: Stage = .Idle
+    pub pid: u32 = 0
+    pub start_us: u64 = 0
+    pub name: str = ""
+    pub waited: f32 = 0.0
+    pub force: bool = false
+    /// Asked in the list, so answered there too.
+    pub in_row: bool = false
+    /// Pid and start time of the processes that run from inside the app's own bundle. Looked up when
+    /// force is offered. Never what merely runs under it: a terminal's shells are not its helpers.
+    pub helpers: Vec<(u32, u64)> = []
+    pub counted: bool = false
+    pub with_helpers: bool = false
+}
+
+/// Where the keyboard should go next. The window loop carries it out.
+@derive(Copy, Eq) pub enum Focus { Keep, Search, List }
+
+/// A signal for the window loop to send. The model itself never touches the system.
+@derive(Copy) pub struct Order { pub pid: u32, pub start_us: u64, pub force: bool }
+
+/// Seconds a process gets to close by itself before force is offered.
+pub const PATIENCE: f32 = 3.0
+
+/// Text about the picked process that is read on demand.
+pub struct Detail { pub pid: u32 = 0, pub path: str = "", pub args: str = "" }
+
+pub struct App {
+    pub snap: Snapshot = Snapshot {}
+    pub ready: bool = false
+    pub vessels: Vec<Vessel> = []
+    /// Newest last, 0 to 1.
+    pub cpu_past: Vec<f32> = []
+    /// Memory pressure, 0 to 1.
+    pub press_past: Vec<f32> = []
+    /// Machine rates in the order of `Proc.flow`.
+    pub flow_past: Vec<[f32; 5]> = []
+    pub press: f32 = 0.0
+    pub shown_press: f32 = 0.0
+    pub lens: Lens = .Cpu
+    /// The sort last used in each lens.
+    pub sorts: [Sort; 5] = [Sort.Cpu, Sort.Memory, Sort.Read, Sort.Down, Sort.Power]
+    pub ending: Ending = Ending {}
+    pub order: Option<Order> = .None
+    /// How the last ending went, for the footer.
+    pub note: str = ""
+    pub note_age: f32 = 0.0
+    /// Name and newest start time of what was ended, to notice it coming back.
+    pub gone: str = ""
+    pub gone_us: u64 = 0
+    pub cpu: f32 = 0.0
+    pub shown_cpu: f32 = 0.0
+    pub shown_mem: f64 = 0.0
+    pub shape: Shape = .Owner
+    pub sort: Sort = .Cpu
+    pub query: str = ""
+    pub open: std.Set<u32> = std.Set.new()
+    pub rows: Vec<Row> = []
+    pub picked: Option<u32> = .None
+    pub detail: Detail = Detail {}
+    pub held: bool = false
+    pub scroll: f32 = 0.0
+    /// Index into PACES.
+    pub pace: u64 = 1
+    pub paused: bool = false
+    /// Seconds between readings while nobody uses Pulse. 0 while somebody does.
+    pub resting: u64 = 0
+    pub liquid: bool = false
+    pub settings: Settings = Settings {}
+    pub sheet: Sheet = .None
+    /// 0 off, 1 on, 2 macOS wants it allowed first, 3 not possible.
+    pub login: u32 = 0
+    /// Requests for the window loop.
+    pub set_login: Option<bool> = .None
+    pub focus: Focus = .Keep
+    /// The first half of gg or dd.
+    pub pending: u32 = 0
+    pub time: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+}
+
+pub fn App.used(a: App) -> u64 { a.snap.system.mem_app + a.snap.system.mem_wired + a.snap.system.mem_compressed }
+
+pub fn App.find(a: App, pid: u32) -> Option<u64> {
+    for i in 0..a.snap.procs.len() { if a.snap.procs[i].pid == pid { return .Some(i) } }
+    .None
+}
+
+priv fn push_past(mut past: Vec<f32>, x: f32) {
+    if past.len() >= HISTORY { let _ = try { past.remove(0)? } catch { std.NotFound { .. } => 0.0 } }
+    past.push(x)
+}
+
+/// A new reading arrived.
+pub fn App.take(mut a: App, move s: Snapshot) {
+    a.snap = move s
+    let n = a.snap.loads.len()
+    while a.vessels.len() < n { a.vessels.push(Vessel {}) }
+    let sum: f32 = 0.0
+    for i in 0..n {
+        let x = std.num.clamp(a.snap.loads[i], 0.0, 1.0)
+        let v = a.vessels[i]
+        // Small wobbles only move the level. Stirring for them would keep an idle machine drawing.
+        let jump = (x - v.goal).abs()
+        if jump > 0.12 { v.stir = std.num.min(1.0, v.stir + jump * 0.7) }
+        v.goal = x
+        a.vessels[i] = v
+        sum += x
+    }
+    a.cpu = if n == 0 { 0.0 } else { sum / n.to_f32() }
+    let total = std.num.max(a.snap.system.mem_total, 1u64)
+    push_past(mut a.cpu_past, a.cpu)
+    let free = a.snap.system.available
+    a.press = if free > 0 { 1.0 - std.num.min(free, 100u32).to_f32() / 100.0 } else { (a.used().to_f64() / total.to_f64()).to_f32() }
+    push_past(mut a.press_past, a.press)
+    if a.flow_past.len() >= HISTORY { let _ = try { a.flow_past.remove(0)? } catch { std.NotFound { .. } => [0.0f32; 5] } }
+    a.flow_past.push(a.snap.flow)
+    if a.lens == .Battery && a.snap.system.battery == 0 { a.look(.Cpu) }
+    a.look_for_return()
+    a.ready = true
+    if a.asking() && a.find(a.ending.pid).is_none() { a.ending = Ending {} }
+    if a.picked is .Some(pid) { if a.find(pid).is_none() { a.picked = .None } }
+    a.arrange()
+}
+
+/// Rebuilds the list. While the pointer rests on it, surviving rows keep their order.
+pub fn App.arrange(mut a: App) {
+    let none: Vec<Row> = []
+    let still = a.held || (a.ending.in_row && a.asking())
+    a.rows = build(a.snap.procs.view_of(), a.shape, a.sort, a.open, a.query, if still { a.rows.view_of() } else { none.view_of() })
+}
+
+pub fn App.act(mut a: App, msg: Msg) {
+    match msg {
+        .Shape(s) => { a.shape = s; a.scroll = 0.0; a.rows.clear(); a.arrange() }
+        .Look(l) => { a.sheet = .None; if l != .Battery || a.snap.system.battery != 0 { a.look(l) } }
+        .SortBy(s) => { a.sort = s; a.sorts[a.lens.index()] = s; a.scroll = 0.0; a.rows.clear(); a.arrange() }
+        .Search(q) => { a.query = q.clone(); a.scroll = 0.0; a.rows.clear(); a.arrange() }
+        .Sheet(s) => a.sheet = if a.sheet == s { .None } else { s }
+        .Choose(c, on) => a.choose(c, on)
+        .Bar(b) => a.settings.bar = b
+        .BarPace(i) => a.settings.bar_pace = std.num.min(i, BAR_PACES.len - 1)
+        .Login(on) => a.set_login = .Some(on)
+        .Vim(ch) => a.vim(ch)
+        .Page(by) => a.page(by)
+        .LeaveSearch => { a.focus = .List; if a.place().is_none() { a.go(0) } }
+        .ClearSearch => { a.focus = .List; if a.pending != 0 { a.pending = 0 } else if a.sheet != .None && !a.asking() { a.sheet = .None } else if a.asking() { a.ending = Ending {} } else if a.query != "" { a.query = ""; a.arrange() } else { a.picked = .None } }
+        .Toggle(pid) => {
+            if a.open.contains(pid) { let _ = a.open.remove(pid) } else { let _ = a.open.insert(pid) }
+            a.arrange()
+        }
+        .OpenAll(on) => {
+            a.open.clear()
+            if on { for p in a.snap.procs { let _ = a.open.insert(p.pid) } }
+            let above = a.top_of_picked()
+            a.arrange()
+            // A picked helper that is folded away hands over to the row it went into.
+            if above is .Some(pid) { if a.place().is_none() { a.pick(pid) }; a.show_picked() }
+        }
+        .Pick(pid) => { a.sheet = .None; a.pick(pid) }
+        .Unpick => { if a.asking() { a.ending = Ending {} }; a.picked = .None }
+        .End => {
+            let .Some(pid) = a.picked else { return }
+            if a.ending.stage == .Idle || a.ending.in_row { a.ask(pid, false) }
+        }
+        .EndRow(pid) => a.ask(pid, true)
+        .EndCancel => a.ending = Ending {}
+        .EndHelpers => a.ending.with_helpers = !a.ending.with_helpers
+        .EndNow(force) => {
+            // Force is an answer to "still running", never the first move.
+            if (a.ending.stage == .Ask && !force) || (a.ending.stage == .Stuck && force && !a.ending.force) {
+                a.ending.stage = .Sent
+                a.ending.force = force
+                a.order = .Some(Order { pid: a.ending.pid, start_us: a.ending.start_us, force })
+            }
+        }
+        .Step(by) => { a.step(by); a.show_picked() }
+        .Scroll(y) => a.scroll = y
+        // Shows a process in the tree: opens everything above it.
+        .Reveal(pid) => {
+            a.query = ""
+            if a.shape == .Flat { a.shape = .Owner }
+            for up in lineage(a.snap.procs.view_of(), a.shape, pid) { if up != pid { let _ = a.open.insert(up) } }
+            a.pick(pid)
+            a.arrange()
+            a.show_picked()
+        }
+        .Pace(i) => { a.pace = std.num.min(i, PACES.len - 1); a.paused = false }
+        .Pause => a.paused = !a.paused
+        .Hold(on) => { if a.held != on { a.held = on; if !on { a.arrange() } } }
+        .Stir { ix, x } => if !a.settings.still && ix < a.vessels.len() { a.vessels[ix].contact = std.num.clamp(x, 0.0, 1.0); a.vessels[ix].stir = std.num.max(a.vessels[ix].stir, 0.8) }
+    }
+}
+
+fn App.step(mut a: App, by: i32) {
+    if a.rows.is_empty() { return }
+    let at: i64 = -1
+    if a.picked is .Some(pid) { for i in 0..a.rows.len() { if a.rows[i].pid == pid { at = i.to_i64() } } }
+    let next = std.num.clamp(at + by.to_i64(), 0i64, a.rows.len().to_i64() - 1)
+    a.pick(a.rows[next.to_u64()].pid)
+}
+
+/// Whether any row in the list is open, so "all" means closing them.
+pub fn App.any_open(a: App) -> bool {
+    for r in a.rows { if r.kids > 0 && a.open.contains(r.pid) { return true } }
+    false
+}
+
+/// The outermost row above the picked one, or the picked one itself.
+fn App.top_of_picked(a: App) -> Option<u32> {
+    let .Some(at) = a.place() else { return .None }
+    let up = at
+    while up > 0 && a.rows[up].depth > 0 { up -= 1 }
+    .Some(a.rows[up].pid)
+}
+
+fn App.look(mut a: App, l: Lens) {
+    a.lens = l
+    a.sort = a.sorts[l.index()]
+    a.scroll = 0.0
+    a.rows.clear()
+    a.arrange()
+}
+
+/// Opens the question. Nothing is sent.
+fn App.ask(mut a: App, pid: u32, in_row: bool) {
+    // An order already given is followed to its end.
+    if a.ending.stage == .Sent || a.ending.stage == .Wait { return }
+    let .Some(i) = a.find(pid) else { return }
+    if a.snap.procs[i].can_end != 0 { return }
+    a.ending = Ending { stage: .Ask, pid, start_us: a.snap.procs[i].start_us, name: a.snap.procs[i].name.clone(), in_row }
+}
+
+fn App.pick(mut a: App, pid: u32) {
+    if a.picked != .Some(pid) && a.asking() { a.ending = Ending {} }
+    a.picked = .Some(pid)
+}
+
+pub fn App.asking(a: App) -> bool { a.ending.stage == .Ask || a.ending.stage == .Failed }
+
+pub fn App.say(mut a: App, move words: str) { a.note = move words; a.note_age = 0.0 }
+
+/// The order was carried out with `result`, one of PULSE_END_*.
+pub fn App.sent(mut a: App, result: u32) {
+    a.order = .None
+    a.ending.waited = 0.0
+    // "Already gone" is found out by `watch`, like any other end.
+    a.ending.stage = if result < 2 { .Wait } else { .Failed }
+}
+
+/// Follows an ending: `alive` is asked of the system each time round.
+pub fn App.watch(mut a: App, alive: bool, dt: f32) {
+    if a.ending.stage != .Wait && a.ending.stage != .Stuck { return }
+    a.ending.waited += dt
+    if a.ending.stage == .Wait && a.ending.waited >= PATIENCE {
+        a.ending.stage = .Stuck
+        // Forcing needs more words than a row holds, so the panel takes over.
+        if alive && a.ending.in_row { a.ending.in_row = false; a.picked = .Some(a.ending.pid) }
+    }
+    if alive { return }
+    let name = a.ending.name.clone()
+    a.gone_us = a.ending.start_us
+    for p in a.snap.procs { if p.name == name && p.start_us > a.gone_us { a.gone_us = p.start_us } }
+    a.gone = name.clone()
+    a.ending = Ending {}
+    a.say("$name has ended")
+}
+
+/// launchd and some apps start a process again at once. Saying so beats looking broken.
+fn App.look_for_return(mut a: App) {
+    if a.gone == "" { return }
+    let back: u32 = 0
+    for p in a.snap.procs { if p.name == a.gone && p.start_us > a.gone_us { back = p.pid } }
+    if back != 0 { a.say("${a.gone} was started again (PID $back)") }
+    if back != 0 || a.note_age > 8.0 { a.gone = "" }
+}
+
+/// The smallest 1, 2 or 5 times a power of ten that holds every value, and at least `least`.
+pub fn ceiling(past: [f32], least: f64) -> f64 {
+    let most = least
+    for x in past { if x.to_f64() > most { most = x.to_f64() } }
+    let unit: f64 = 1.0
+    while unit * 10.0 < most { unit *= 10.0 }
+    if most <= unit { unit } else if most <= unit * 2.0 { unit * 2.0 } else if most <= unit * 5.0 { unit * 5.0 } else { unit * 10.0 }
+}
+
+/// Bytes per second in decimal units, as drives and network plans are sold.
+pub fn rate_text(x: f32) -> str {
+    let b = x.to_f64()
+    if b >= 999.5e6 { return "${fixed(b / 1.0e9, 1)} GB" }
+    if b >= 999.5e3 { return "${fixed(b / 1.0e6, if b >= 99.5e6 { 0 } else { 1 })} MB" }
+    // Something, but too little to round up. Not the same as nothing.
+    if b >= 1.0 && b < 500.0 { return "<1 KB" }
+    "${fixed(b / 1.0e3, 0)} KB"
+}
+
+pub fn watts_text(w: f32) -> str {
+    let x = w.to_f64()
+    if x >= 9.95 { "${fixed(x, 0)} W" } else if x >= 0.995 { "${fixed(x, 1)} W" } else { "${fixed(x * 1000.0, 0)} mW" }
+}
+
+/// Moves everything on by `dt` seconds. False when nothing moves, so the app stops drawing.
+pub fn App.advance(mut a: App, dt: f32) -> bool {
+    let moving = false
+    for i in 0..a.vessels.len() {
+        let v = a.vessels[i]
+        // Two half steps keep the spring stable after a dropped frame.
+        for _ in 0..2u64 {
+            v.speed += ((v.goal - v.level) * 60.0 - v.speed * 13.0) * dt * 0.5
+            v.level += v.speed * dt * 0.5
+        }
+        if (v.goal - v.level).abs() < 0.004 && v.speed.abs() < 0.03 { v.level = v.goal; v.speed = 0.0 } else { moving = true }
+        v.stir *= std.f32.exp(-dt * 4.0)
+        if v.stir < 0.05 { v.stir = 0.0 } else { moving = true }
+        a.vessels[i] = v
+    }
+    let ease = 1.0 - std.f32.exp(-dt * 8.0)
+    if (a.cpu - a.shown_cpu).abs() > 0.004 { a.shown_cpu += (a.cpu - a.shown_cpu) * ease; moving = true } else { a.shown_cpu = a.cpu }
+    let used = a.used().to_f64()
+    if (used - a.shown_mem).abs() > 5.0e7 { a.shown_mem += (used - a.shown_mem) * ease.to_f64(); moving = true } else { a.shown_mem = used }
+    if (a.press - a.shown_press).abs() > 0.004 { a.shown_press += (a.press - a.shown_press) * ease; moving = true } else { a.shown_press = a.press }
+    if moving { a.time += dt }
+    moving
+}
+
+/// Puts everything where it was heading, so a resting window draws one frame per reading.
+pub fn App.settle(mut a: App) {
+    for i in 0..a.vessels.len() { a.vessels[i].level = a.vessels[i].goal; a.vessels[i].speed = 0.0; a.vessels[i].stir = 0.0 }
+    a.shown_cpu = a.cpu
+    a.shown_mem = a.used().to_f64()
+    a.shown_press = a.press
+}
+
+/// The menu bar and its menu, laid out as native/pulse.h says: the figures, then CPU and memory, each
+/// with the three apps that use most of it.
+pub fn App.menu_text(a: App, paused: bool) -> str {
+    if !a.ready { return "–" }
+    let s = a.snap.system
+    let cpu = "${fixed((a.cpu * 100.0).to_f64(), 0)}%"
+    let mem = size_text(a.used())
+    // A blank as wide as a digit, so the menu bar does not shift between 9% and 10%.
+    let pad = if a.cpu < 0.095 { "\u{2007}" } else { "" }
+    let short = match a.settings.bar { .Dot => "", _ => if paused { "Paused" } else { match a.settings.bar { .Cpu => "$pad$cpu", .Memory => mem.clone(), _ => "$pad$cpu  $mem" } } }
+    let state = match s.pressure { 2 => "Pressure is high", 4 => "Pressure is critical", _ => "" }
+    let full = if s.mem_total == 0 { 0.0 } else { a.used().to_f64() / s.mem_total.to_f64() }
+    let out = "$short\nCPU\t$cpu\t${fixed((a.cpu * 1000.0).to_f64(), 0)}\t${if paused { "Paused" } else { "" }}"
+    out.push(top_rows(a, .Cpu))
+    out.push("\nMemory\t${fixed(a.used().to_f64() / 1073741824.0, 1)} of ${fixed(s.mem_total.to_f64() / 1073741824.0, 0)} GB\t${fixed(full * 1000.0, 0)}\t$state")
+    out.push(top_rows(a, .Memory))
+    out
+}
+
+priv fn top_rows(a: App, by: Sort) -> str {
+    let shut: std.Set<u32> = std.Set.new()
+    let none: Vec<Row> = []
+    let rows = build(a.snap.procs.view_of(), .Owner, by, shut, "", none.view_of())
+    let out = ""
+    for i in 0..std.num.min(rows.len(), 3u64) {
+        let r = rows[i]
+        out.push("\n${r.pid}\t${a.snap.procs[r.ix.to_u64()].name}\t${if by == .Cpu { percent_text(r.cpu) } else { size_text(r.mem) }}")
+    }
+    out
+}
+
+pub fn fixed(v: f64, places: u64) -> str {
+    let scale: u64 = if places == 0 { 1 } else { 10 }
+    let n = (std.num.max(v, 0.0) * scale.to_f64() + 0.5).to_u64()
+    if places == 0 { "$n" } else { "${n / scale}.${n % scale}" }
+}
+
+/// Memory in binary units, as Activity Monitor counts it.
+pub fn size_text(bytes: u64) -> str {
+    let b = bytes.to_f64()
+    if b >= 1073741824.0 { return "${fixed(b / 1073741824.0, 1)} GB" }
+    if b >= 1048576.0 { return "${fixed(b / 1048576.0, 0)} MB" }
+    "${fixed(b / 1024.0, 0)} KB"
+}
+
+pub fn percent_text(cpu: f32) -> str { if cpu >= 100.0 { "${fixed(cpu.to_f64(), 0)}%" } else { "${fixed(cpu.to_f64(), 1)}%" } }

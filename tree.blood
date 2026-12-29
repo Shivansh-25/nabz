@@ -1,0 +1,265 @@
+/// Who belongs to whom. Pure: no system access, so tests feed it made-up processes.
+namespace pulse
+
+/// Owner follows the app macOS holds responsible when launchd is only the technical parent.
+/// Launch is the kernel's parent chain, unchanged. Flat has no nesting.
+@derive(Copy, Eq) pub enum Shape { Owner, Launch, Flat }
+@derive(Copy, Eq) pub enum Sort { Cpu, Memory, Name, Read, Write, Down, Up, Power }
+
+/// One visible line of the list.
+@derive(Copy) pub struct Row {
+    /// Index into the processes the row was built from.
+    pub ix: u32
+    pub pid: u32
+    pub depth: u32 = 0
+    /// Direct children, and everything below.
+    pub kids: u32 = 0
+    pub below: u32 = 0
+    pub open: bool = false
+    /// Self plus everything below. In Flat, self only.
+    pub cpu: f32 = 0.0
+    pub mem: u64 = 0
+    /// As in `Proc`. Known as soon as one process in it is.
+    pub flow: [f32; 5] = [-1.0f32; 5]
+    /// Shown only because something below matches the search.
+    pub faint: bool = false
+}
+
+/// Where a sort finds its number in `flow`.
+pub fn flow_of(sort: Sort) -> Option<u64> {
+    match sort { .Read => .Some(READ), .Write => .Some(WRITE), .Down => .Some(DOWN), .Up => .Some(UP), .Power => .Some(POWER), _ => .None }
+}
+
+/// What the row is sorted by, as a number.
+pub fn Row.amount(r: Row, sort: Sort) -> f64 {
+    if flow_of(sort) is .Some(k) { return r.flow[k].to_f64() }
+    if sort == .Memory { r.mem.to_f64() } else { r.cpu.to_f64() }
+}
+
+/// "No process" in the parent and rank tables.
+priv const NONE: u32 = 4294967295
+
+/// pid -> index into the processes.
+priv fn index_of(procs: [Proc]) -> Map<u32, u32> {
+    let at: Map<u32, u32> = Map.with_capacity(procs.len())
+    for i in 0..procs.len() { at.insert(procs[i].pid, i.to_u32()) }
+    at
+}
+
+priv fn lookup(at: Map<u32, u32>, pid: u32) -> u32 {
+    if at.get_view(pid) is .Some(i) { i } else { NONE }
+}
+
+/// The parent of every process (an index, or NONE for a root). Never holds a cycle.
+priv fn parents(procs: [Proc], at: Map<u32, u32>, shape: Shape) -> Vec<u32> {
+    let n = procs.len()
+    let up: Vec<u32> = Vec.filled(n, NONE)
+    if shape == .Flat { return up }
+    // The edge is macOS's opinion, not the kernel's, so it may be dropped to break a cycle.
+    let by_resp: Vec<bool> = Vec.filled(n, false)
+    for i in 0..n {
+        let pid = procs[i].pid
+        let ppid = procs[i].ppid
+        if ppid == 0 { continue }
+        let real = if ppid == pid { NONE } else { lookup(at, ppid) }
+        if shape == .Launch {
+            up[i] = real
+        } else if ppid > 1 && real != NONE {
+            up[i] = real
+        } else {
+            let resp = procs[i].resp
+            if resp > 1 && resp != pid {
+                let owner = lookup(at, resp)
+                if owner != NONE {
+                    up[i] = owner
+                    by_resp[i] = true
+                }
+            }
+        }
+    }
+    cut_cycles(procs, mut up, by_resp)
+    up
+}
+
+/// Every process has at most one parent, so each cycle is found once by walking up from anywhere.
+priv fn cut_cycles(procs: [Proc], mut up: Vec<u32>, by_resp: Vec<bool>) {
+    let n = up.len()
+    // 0 not seen, 1 on the path being walked, 2 settled.
+    let state: Vec<u8> = Vec.filled(n, 0u8)
+    let path: Vec<u32> = []
+    for start in 0..n {
+        let v = start.to_u32()
+        while v != NONE && state[v.to_u64()] == 0 {
+            state[v.to_u64()] = 1
+            path.push(v)
+            v = up[v.to_u64()]
+        }
+        if v != NONE && state[v.to_u64()] == 1 {
+            // The weakest edge goes: a resp edge before a kernel one, then the lowest pid.
+            let cut = v
+            let c = up[v.to_u64()]
+            while c != v {
+                let a = c.to_u64()
+                let b = cut.to_u64()
+                if (by_resp[a] && !by_resp[b]) || (by_resp[a] == by_resp[b] && procs[a].pid < procs[b].pid) { cut = c }
+                c = up[a]
+            }
+            up[cut.to_u64()] = NONE
+        }
+        for p in path { state[p.to_u64()] = 2 }
+        path.clear()
+    }
+}
+
+/// The chain of pids from the root down to `pid`, or empty when there is no such process.
+pub fn lineage(procs: [Proc], shape: Shape, pid: u32) -> Vec<u32> {
+    let at = index_of(procs)
+    let up = parents(procs, at, shape)
+    let chain: Vec<u32> = []
+    let v = lookup(at, pid)
+    while v != NONE {
+        chain.push(procs[v.to_u64()].pid)
+        v = up[v.to_u64()]
+    }
+    chain.reverse()
+    chain
+}
+
+@derive(Copy) priv struct Key {
+    /// Position in the previous rows while the order is held, NONE for newcomers.
+    rank: u32
+    cpu: f32
+    mem: u64
+    /// The rate being sorted by, if it is one.
+    rate: f32
+    pid: u32
+    ix: u32
+}
+
+priv fn matches(p: Proc, needle: str, number: bool) -> bool {
+    if number && "${p.pid}" == needle { return true }
+    std.text.contains(std.text.lower(p.name), needle) || std.text.contains(std.text.lower(role_name(p.role)), needle)
+}
+
+priv fn all_digits(s: str) -> bool {
+    for i in 0..s.len() { if !std.text.is_ascii_digit(s.byte(i)) { return false } }
+    !s.is_empty()
+}
+
+/// The visible lines, top to bottom. A non-empty `before` holds its sibling order.
+pub fn build(procs: [Proc], shape: Shape, sort: Sort, open: std.Set<u32>, query: str, before: [Row]) -> Vec<Row> {
+    let n = procs.len()
+    let at = index_of(procs)
+    let up = parents(procs, at, shape)
+
+    let needle = std.text.lower(std.text.trim(query))
+    let searching = !needle.is_empty()
+    let number = all_digits(needle)
+    let hit: Vec<bool> = Vec.filled(n, false)
+    if searching { for i in 0..n { hit[i] = matches(procs[i], needle, number) } }
+
+    // Totals flow from the leaves up, without recursion.
+    let kids: Vec<u32> = Vec.filled(n, 0u32)
+    for i in 0..n { if up[i] != NONE { kids[up[i].to_u64()] += 1 } }
+    let cpu: Vec<f32> = Vec.with_capacity(n)
+    let mem: Vec<u64> = Vec.with_capacity(n)
+    let flow: Vec<[f32; 5]> = Vec.with_capacity(n)
+    for i in 0..n {
+        // NaN and negative rates count as nothing.
+        cpu.push(if procs[i].cpu > 0.0 { procs[i].cpu } else { 0.0 })
+        mem.push(procs[i].mem)
+        flow.push(procs[i].flow)
+    }
+    let below: Vec<u32> = Vec.filled(n, 0u32)
+    let hit_below: Vec<bool> = Vec.filled(n, false)
+    let waiting: Vec<u32> = kids.clone()
+    let ready: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n { if kids[i] == 0 { ready.push(i.to_u32()) } }
+    let done: u64 = 0
+    while done < ready.len() {
+        let c = ready[done].to_u64()
+        done += 1
+        if up[c] == NONE { continue }
+        let p = up[c].to_u64()
+        cpu[p] = cpu[p] + cpu[c]
+        mem[p] = std.u64.saturating_add(mem[p], mem[c])
+        for k in 0..FLOWS { if flow[c][k] >= 0.0 { flow[p][k] = std.num.max(flow[p][k], 0.0) + flow[c][k] } }
+        below[p] += below[c] + 1
+        if hit[c] || hit_below[c] { hit_below[p] = true }
+        waiting[p] -= 1
+        if waiting[p] == 0 { ready.push(up[c]) }
+    }
+
+    // One sort of everything, then dealt out to the parents, leaves every sibling list sorted.
+    let rank: Vec<u32> = Vec.filled(n, NONE)
+    for r in 0..before.len() {
+        let i = lookup(at, before[r].pid)
+        if i != NONE { rank[i.to_u64()] = r.to_u32() }
+    }
+    let names: Vec<str> = []
+    if sort == .Name { for i in 0..n { names.push(std.text.lower(procs[i].name)) } }
+    let keys: Vec<Key> = Vec.with_capacity(n)
+    let by_flow = flow_of(sort)
+    for i in 0..n { keys.push(Key { rank: rank[i], cpu: cpu[i], mem: mem[i], rate: if by_flow is .Some(k) { flow[i][k] } else { 0.0 }, pid: procs[i].pid, ix: i.to_u32() }) }
+    keys.sort_unstable_by { a, b =>
+        let first = a.rank.cmp(b.rank)
+        if first != .Equal {
+            first
+        } else {
+            let by = match sort {
+                .Cpu => if a.cpu > b.cpu { Ordering.Less } else if a.cpu < b.cpu { Ordering.Greater } else { Ordering.Equal },
+                .Memory => b.mem.cmp(a.mem),
+                .Name => std.text.cmp(names[a.ix.to_u64()], names[b.ix.to_u64()]),
+                _ => if a.rate > b.rate { Ordering.Less } else if a.rate < b.rate { Ordering.Greater } else if a.cpu > b.cpu { Ordering.Less } else if a.cpu < b.cpu { Ordering.Greater } else { Ordering.Equal },
+            }
+            if by != .Equal { by } else if a.pid != b.pid { a.pid.cmp(b.pid) } else { a.ix.cmp(b.ix) }
+        }
+    }
+
+    // Slot `p` holds the children of `p`; slot `n` holds the roots.
+    let start: Vec<u64> = Vec.filled(n + 2, 0u64)
+    for i in 0..n { start[(if up[i] == NONE { n } else { up[i].to_u64() }) + 1] += 1 }
+    for s in 0..n + 1 { start[s + 1] += start[s] }
+    let next: Vec<u64> = start.clone()
+    let under: Vec<u32> = Vec.filled(n, 0u32)
+    for k in keys {
+        let i = k.ix.to_u64()
+        let slot = if up[i] == NONE { n } else { up[i].to_u64() }
+        under[next[slot]] = k.ix
+        next[slot] += 1
+    }
+
+    // Depth first with our own stack. `inside` means a match is this row or above it.
+    let rows: Vec<Row> = []
+    let stack: Vec<(u32, u32, bool)> = []
+    let r = start[n + 1]
+    while r > start[n] {
+        r -= 1
+        let i = under[r].to_u64()
+        if !searching || hit[i] || hit_below[i] { stack.push((under[r], 0u32, false)) }
+    }
+    while !stack.is_empty() {
+        let top = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        let i = top.0.to_u64()
+        let depth = top.1
+        let inside = top.2 || (searching && hit[i])
+        let pid = procs[i].pid
+        let opened = kids[i] > 0 && (!searching || inside) && open.contains(pid)
+        let shown = false
+        let c = start[i + 1]
+        while c > start[i] {
+            c -= 1
+            let child = under[c].to_u64()
+            if opened || (searching && (hit[child] || hit_below[child])) {
+                stack.push((under[c], depth + 1, inside))
+                shown = true
+            }
+        }
+        rows.push(Row {
+            ix: top.0, pid, depth, kids: kids[i], below: below[i], open: shown,
+            cpu: cpu[i], mem: mem[i], flow: flow[i], faint: searching && !hit[i],
+        })
+    }
+    rows
+}

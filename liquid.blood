@@ -1,0 +1,304 @@
+/// Derived from Leech, Copyright (c) 2026 Cyril Tovena, MIT; see THIRD_PARTY.md
+///
+/// Metal shaders: one quad per vessel, bar, drop, halo or history segment, with the state of the
+/// liquid in the quad's colours. Without them every mark has a flat stand-in.
+namespace pulse
+
+pub const VESSEL: u32 = 1
+pub const HALO: u32 = 2
+pub const DROP: u32 = 3
+pub const TRACE: u32 = 4
+/// How far a halo reaches around its vessel, in points.
+pub const REACH: f32 = 34.0
+/// New York, which macOS keeps out of the list of font families.
+pub const SERIF: u8 = ui.FACE_USER
+pub const SERIF_FILE: str = "/System/Library/Fonts/NewYork.ttf"
+
+pub extern service Skin {
+    /// Returns `slot`, or 0 when the shader does not compile.
+    @target(os: "macos") fn register(host: u64, slot: u32, source: [u8], entry: [u8]) -> u32 = "blood_mac_register_material";
+}
+
+/// False when the machine cannot run the shaders. The window then draws flat marks.
+pub fn dress(sh: ui.Window) -> bool needs { Skin } {
+    if std.os.target_os() != 1 { return false }
+    let host = sh.core.host_handle()
+    Skin.register(host, VESSEL, SHADER, "vessel_fs") == VESSEL && Skin.register(host, HALO, SHADER, "halo_fs") == HALO
+        && Skin.register(host, DROP, SHADER, "drop_fs") == DROP && Skin.register(host, TRACE, SHADER, "trace_fs") == TRACE
+}
+
+/// Registers New York for the wordmark and the large numbers.
+pub fn load_font(mut sh: ui.Window) needs { ui.WindowHost } {
+    if std.os.target_os() == 1 { let _ = sh.font(SERIF, SERIF_FILE, 2) }
+}
+
+priv const SHADER: str = """
+constant float PI2 = 6.28318530718f;
+
+static float hash1(float n) { return fract(sin(n * 127.1f) * 43758.5453f); }
+static float hash2(float2 p) { return fract(sin(dot(p, float2(127.1f, 311.7f))) * 43758.5453f); }
+static float2 grad2(float2 i) { float a = PI2 * hash2(i); return float2(cos(a), sin(a)); }
+// Gradient noise around 0.5. Value noise would show its square grid in a large vessel.
+static float noise2(float2 p) {
+    float2 i = floor(p), f = fract(p);
+    float2 k = f * f * f * (f * (f * 6.0f - 15.0f) + 10.0f);
+    float low = mix(dot(grad2(i), f), dot(grad2(i + float2(1, 0)), f - float2(1, 0)), k.x);
+    float high = mix(dot(grad2(i + float2(0, 1)), f - float2(0, 1)), dot(grad2(i + float2(1, 1)), f - float2(1, 1)), k.x);
+    return 0.5f + 0.75f * mix(low, high, k.y);
+}
+static float2 turned(float2 p) { return float2(0.8f * p.x + 0.6f * p.y, 0.8f * p.y - 0.6f * p.x); }
+
+// Bends a wave softly before it reaches the lid (up) or the floor (down).
+static float held(float s, float up, float down) {
+    float most = max(s < 0.0f ? up : down, 0.01f);
+    return most * tanh(s / most);
+}
+
+// How far the surface at x lies below its level. t is in turns of the 8 second clock, so every
+// wave does a whole number of turns and the clock can wrap.
+static float swell(float x, float w, float3 wave, float stir, float seed, float t) {
+    float k = PI2 * 0.5f * x / w;
+    float s = wave.x * cos(k) + wave.y * cos(2.0f * k) + wave.z * cos(3.0f * k);
+    float a = PI2 * t;
+    s += stir * (2.1f * sin(x * 0.11f + 3.0f * a + seed) + 1.3f * sin(x * 0.23f - 5.0f * a + seed * 2.3f) + 0.6f * sin(x * 0.41f + 8.0f * a + seed * 4.1f));
+    return s;
+}
+
+#define PULSE_IN QuadVOut in [[stage_in]], device const QuadInst *quads [[buffer(0)]], constant FrameUniforms &u [[buffer(1)]],     device const ClipRect *clips [[buffer(2)]], constant float2 &target_px [[buffer(4)]]
+#define PULSE_CLIP     device const QuadInst &q = quads[in.iid];     float2 pt = frag_pt(in.pos, u.viewport_pt, target_px, u.scale);     float aa = 0.5f / max(u.scale, 1.0f);     float cover = 1.0f;     if ((q.flags & 32u) != 0u) { uint slot = q.flags >> 16u; if (slot >= 16384u) discard_fragment(); cover = clip_coverage(clips[slot], pt, aa); }     else if (clip_reject(q.clip, pt)) discard_fragment();
+
+// A core is a glass vessel filled from below; a bar (bit 1024) is filled from the left.
+fragment QuadFOut vessel_fs(PULSE_IN) {
+    PULSE_CLIP
+    float alpha = float(q.fill.w);
+    float level = float(q.fill.x) / max(alpha, 1e-4f);
+    float3 wave = float3(float(q.fill.y) / max(alpha, 1e-4f), float(q.fill.z) / max(alpha, 1e-4f), float(q.second_ink.x));
+    float stir = float(q.second_ink.y);
+    uint bits = uint(float(q.second_ink.z) + 0.5f);
+    float seed = float(bits & 31u);
+    bool hot = (bits & 32u) != 0u, bar = (bits & 1024u) != 0u;
+    float time = float(q.border.x) - 1.0f;
+    float turn = time / 8.0f;
+
+    float2 size = q.rect.zw, half_size = size * 0.5f;
+    float2 p = pt - q.rect.xy;
+    float small = min(size.x, size.y);
+    float radius = min(bar ? 7.0f : 9.0f, small * 0.24f);
+    float d = sdf_rrect(p - half_size, half_size, radius, true);
+    float inside = clamp(0.5f - d / (2.0f * aa), 0.0f, 1.0f);
+    cover *= inside * alpha;
+    if (cover <= 0.001f) discard_fragment();
+    float inset = max(-d, 0.0f);
+    float fine = smoothstep(9.0f, 34.0f, small);
+
+    // Dark glass: lighter where light falls in at the top left, darker towards the walls.
+    float down = p.y / size.y;
+    float tone = 0.80f + 0.40f * hash1(seed + 3.0f);
+    float3 c = mix(float3(0.0215f, 0.0155f, 0.0167f), float3(0.0095f, 0.0066f, 0.0072f), smoothstep(0.0f, 1.0f, down)) * tone;
+    c *= 0.62f + 0.38f * smoothstep(0.0f, 0.22f * small + 2.0f, inset);
+    c += fine * 0.0065f * exp(-length(p / float2(size.x * 0.55f, size.y * 0.35f + 14.0f)) * 1.6f);
+    if (hot) c *= 1.5f;
+
+    // Width is the measurement. Leave a shallow free surface above it and keep the text band dark.
+    float limit = 1.f;
+    float lipLight = 0.f;
+    if (bar) {
+        float end = min(size.x, max(3.f, level * size.x));
+        float swing = saturate(min(end, size.x - end) * .14f);
+        float curve = .6f * cos(PI2 * down) + stir * 1.35f * sin(PI2 * (down + turn * 3.f) + seed);
+        float right = end - p.x + swing * curve;
+        limit = smoothstep(-aa, aa, right);
+        lipLight = level > 0.f ? swing * exp(-abs(right) * 1.3f) : 0.f;
+        wave = float3(.8f * sin(seed + PI2 * turn * 2.0f), .9f * cos(seed + PI2 * turn * 3.0f), .54f);
+        if (level > 0.f) level = .84f;
+    }
+    float3 glass = c;
+    float wet = 0.0f;
+    if (level > 0.0015f) {
+        // The gap that `air` leaves under the lid. A low vessel has none and is full to the brim.
+        float air = size.y < 30.0f ? 0.0f : min(size.y * 0.08f, 12.0f);
+        bool brim = level > 0.985f && air == 0.0f;
+        float top = brim ? -40.0f : max(size.y * (1.0f - level), air);
+        float up = top * 0.85f, below = min((size.y - top) * 0.6f, 60.0f);
+        // The pointer depresses the surface locally. The displaced liquid rises on both sides.
+        float dx = (p.x - float(q.radii.x) * size.x) / clamp(size.x * .16f, 7.f, 48.f);
+        float wake = min(9.f, size.y * .08f) * stir * (1.f - dx * dx) * exp(-.5f * dx * dx);
+        if (bar) wake += 2.4f * stir * sin(abs(dx) * 4.5f - 18.f * turn * PI2) * exp(-abs(dx) * .54f);
+        float s = brim ? 0.0f : held(wake + swell(p.x, size.x, wave, stir, seed, turn), up, below);
+        // The far edge of the surface, seen from slightly above.
+        float lip = brim ? 0.0f : min(clamp(size.x * 0.03f + 2.0f, 1.0f, 6.0f), min(up, below));
+        float back = top - lip + (brim ? 0.0f : held(wake * .78f + swell(p.x + 23.0f, size.x, wave * 0.8f, stir * 0.8f, seed + 1.7f, turn), up, below));
+        float front = top + s;
+        back = min(back, front - 0.4f * lip);
+        wet = clamp(0.5f + (p.y - front) / (2.0f * aa), 0.0f, 1.0f);
+        float face = clamp(0.5f + (p.y - back) / (2.0f * aa), 0.0f, 1.0f) * (1.0f - wet);
+
+        float sunk = max(p.y - max(front, 0.0f), 0.0f);
+        float3 fresh = float3(0.72f, 0.014f, 0.026f), rich = float3(0.37f, 0.0036f, 0.013f), deep = float3(0.070f, 0.0012f, 0.0052f);
+        float reach = clamp(size.y * 0.9f, 40.0f, 420.0f);
+        float3 blood = mix(fresh, rich, smoothstep(0.0f, reach * 0.42f, sunk));
+        blood = mix(blood, deep, smoothstep(reach * 0.22f, reach, sunk));
+        // Thick in the middle, thin at the glass.
+        float wall = exp(-inset / (3.0f + small * 0.045f));
+        blood = mix(blood, blood * 0.42f, wall * 0.75f);
+        if (fine > 0.0f) {
+            // Light that the surface bends into moving lines.
+            float2 g = float2(p.x, sunk) * 0.040f + seed;
+            float drift = sin(PI2 * turn) * 0.9f;
+            float n1 = noise2(g * float2(1.0f, 1.7f) + float2(drift, cos(PI2 * turn) * 0.6f));
+            float n2 = noise2(turned(g) * 2.1f + float2(-cos(PI2 * turn) * 0.8f, drift));
+            float ridge = 1.0f - abs(n1 + n2 - 1.0f) * 2.6f;
+            blood += fine * float3(0.50f, 0.033f, 0.030f) * pow(clamp(ridge, 0.0f, 1.0f), 3.0f) * exp(-sunk / (reach * 0.22f)) * 0.55f;
+            // Bubbles.
+            for (int i = 0; i < 4 && stir > 0.03f; i++) {
+                float h = hash1(seed * 7.0f + float(i) * 13.7f), rise = fract(turn * float(1 + i % 3) + h);
+                float2 at = float2((0.12f + 0.76f * hash1(h * 91.0f)) * size.x + sin(rise * 19.0f + h * 6.0f) * 2.0f, size.y - rise * (size.y - front));
+                float br = 0.9f + 1.8f * hash1(h * 37.0f), dist = length(p - at);
+                float ring = smoothstep(br + 0.7f, br, dist) * (0.25f + 0.75f * smoothstep(br * 0.4f, br, dist));
+                blood += float3(0.75f, 0.16f, 0.13f) * ring * smoothstep(0.03f, 0.3f, stir) * smoothstep(1.0f, 0.9f, rise) * smoothstep(0.0f, 0.06f, rise);
+            }
+        }
+        if (!brim) {
+            // The bright skin just below the surface, and the glow of the air above it.
+            blood += float3(0.55f, 0.070f, 0.048f) * exp(-sunk / 2.0f) + float3(0.16f, 0.010f, 0.008f) * exp(-sunk / (8.0f + 8.0f * fine));
+            float over = max(back - p.y, 0.0f);
+            c += float3(0.090f, 0.0050f, 0.0060f) * exp(-over / (6.0f + small * 0.05f)) * (1.0f - wet) * smoothstep(0.0f, 0.04f, level);
+        }
+        float across = clamp((p.y - back) / max(front - back, 0.5f), 0.0f, 1.0f);
+        float3 skin = mix(float3(0.36f, 0.016f, 0.020f), float3(0.95f, 0.19f, 0.13f), across);
+        if (hot) blood *= 1.18f;
+        c = mix(mix(c, skin, face), blood, wet);
+        wet = max(wet, face);
+    }
+
+    if (bar && level > 0.f) {
+        float textBand = smoothstep(.16f, .34f, down) * (1.f - smoothstep(.72f, .98f, down));
+        float highlight = .55f + .35f * cos(PI2 * (down + turn * 2.f));
+        c *= 1.f - .54f * textBand;
+        c += float3(.94f, .19f, .12f) * lipLight * highlight;
+        c = mix(glass, c, limit);
+        wet *= limit;
+    }
+
+    // Reflections on the front of the glass.
+    if (fine > 0.0f) {
+        float streak = smoothstep(2.5f, 5.0f, p.x) * smoothstep(9.0f + size.x * 0.02f, 6.0f, p.x) * smoothstep(5.0f, 26.0f, p.y) * smoothstep(5.0f, 40.0f, size.y - p.y);
+        c += fine * streak * mix(0.0050f, 0.048f, wet) * float3(1.0f, 0.72f, 0.70f);
+        c += fine * exp(-p.y / 4.0f) * mix(0.004f, 0.035f, wet) * float3(1.0f, 0.75f, 0.72f);
+    }
+    float rim = clamp(0.5f - (d + 1.0f) / (2.0f * aa), 0.0f, 1.0f);
+    float ring = clamp(inside - rim, 0.0f, 1.0f);
+    float3 edge = mix(float3(0.066f, 0.047f, 0.050f), float3(0.026f, 0.018f, 0.019f), down);
+    edge = mix(edge, mix(float3(1.0f, 0.13f, 0.11f), float3(0.30f, 0.006f, 0.016f), smoothstep(0.0f, 0.9f, down)), wet * 0.85f);
+    if (hot) edge = mix(edge, float3(0.62f, 0.50f, 0.47f), 0.45f);
+    c = mix(c, edge, ring * (0.35f + 0.65f * smoothstep(4.0f, 14.0f, small)));
+    float4 o = float4(c * cover, cover);
+    o.rgb = ign_dither_srgb(in.pos.xy, o);
+    return quad_over(o);
+}
+
+// Light that a full vessel throws on what is around it. Only adds, so it may cross other marks.
+fragment QuadFOut halo_fs(PULSE_IN) {
+    PULSE_CLIP
+    float2 half_size = q.rect.zw * 0.5f - 34.0f;
+    float d = sdf_rrect(pt - q.rect.xy - q.rect.zw * 0.5f, half_size, 9.0f, false);
+    if (d <= 0.0f || d >= 34.0f) discard_fragment();
+    float fall = (exp(-d / 4.5f) * 0.55f + exp(-d / 15.0f) * 0.45f) * smoothstep(34.0f, 14.0f, d);
+    float3 c = float3(0.30f, 0.008f, 0.014f) * fall * float(q.fill.x) * cover;
+    c = max(c + ign_dither(in.pos.xy) * 0.077f, 0.0f);
+    return QuadFOut { float4(c, 0.0f), float4(0.0f) };
+}
+
+// The drop: filled to fill.x. A negative fill.x is the wordmark's solid drop.
+fragment QuadFOut drop_fs(PULSE_IN) {
+    PULSE_CLIP
+    float2 size = q.rect.zw, p = pt - q.rect.xy, uv = p / size;
+    float level = float(q.fill.x) - 1.0f;
+    float t = float(q.border.x) - 1.0f;
+    float3 red = float3(.94, .009, .031), light = float3(1, .39, .25), c = float3(0);
+    if (level < 0.f) {
+        float2 h = (uv - float2(.5, .635)) * float2(1.f, 1.065f);
+        float neck = saturate(-h.y / .65f);
+        float r = .361f * (1.f - smoothstep(0.f, 1.f, neck));
+        float d = h.y < 0.f ? abs(h.x) - r : length(h) - .361f;
+        cover *= 1.f - smoothstep(-.022f, .016f, d);
+        c = mix(float3(1, .125, .11), float3(.24, .0005, .014), smoothstep(.20f, .93f, uv.y + .23f * h.x));
+        c += float3(.28, .001, .04) * exp(-abs(uv.y - .44f) * 7.f);
+        float arc = abs(length(h) - .245f);
+        c += float3(1.f, .72f, .62f) * (1.f - smoothstep(.011f, .039f, arc)) * smoothstep(.04f, .11f, -h.x) * smoothstep(-.15f, -.076f, h.y);
+    } else {
+        // A rounded belly and a taper with a continuous tangent at the equator.
+        float2 h = (uv - float2(.5, .615)) * float2(1.f, 1.145f);
+        float neck = saturate(-h.y / .67f);
+        float radius = .364f * (1.f - neck * neck * (2.14f - 1.14f * neck));
+        float d = h.y < 0.f ? (abs(h.x) - radius) * .85f : length(h) - .364f;
+        d = max(d, -h.y - .67f);
+        cover *= 1.f - smoothstep(-.008f, .008f, d);
+        float edge = max(-d, 0.f);
+        float x = h.x / max(.014f, radius);
+        float surface = .936f - .896f * level;
+        float sw = min(1.f, min(level, 1.f - level) * 12.f);
+        surface += sw * (.018f * sin(6.7f * uv.x + PI2 * .5f * t) + .010f * sin(10.f * uv.x - 2.35619f * t) - .026f * x * x);
+        float lip = .041f * sqrt(saturate(1.f - x * x)) * sw;
+        float depth = uv.y - surface;
+        float wet = smoothstep(-.006f, .006f, depth + lip) * step(.0001f, level);
+        float ridge = exp(-abs(depth - lip) * 145.f);
+        float spec = exp(-abs(depth + lip) * 108.f);
+        // Dark translucent glass with a soft reflection on each shoulder.
+        c = float3(.018, .001, .005) + float3(.118, .005, .014) * (.45f + .4f * x);
+        c += float3(.24, .044, .054) * exp(-9.f * edge) * smoothstep(.2f, .72f, -x);
+        float3 wine = mix(float3(.93, .006, .026), float3(.19, .0009, .009), smoothstep(.0f, .45f, depth));
+        wine += red * .39f * exp(-abs(h.y - .277f) * 14.f);
+        wine *= .54f + .46f * smoothstep(.0f, .096f, edge);
+        float3 face = mix(float3(1, .039, .055), float3(1, .30, .23), saturate(.48f - x * .48f));
+        wine = mix(wine, face, 1.f - smoothstep(-.004f, .005f, depth - lip));
+        c = mix(c, wine + light * (.43f * ridge + .49f * spec), wet);
+        for (int j = 0; j < 7; j++) {
+            float u0 = float(j) * .618034f;
+            float age = fract(t * .25f + u0);
+            float2 bubble = float2(.5f + .24f * sin(u0 * 18.f + age * 2.f), mix(.925f, surface + .05f, age));
+            float dist = length((uv - bubble) * size);
+            c += float3(1, .35, .23) * exp(-dist * dist * .88f) * wet * sin(age * 3.14159f);
+        }
+        // Two curved rectangular light sources reflected by the outer glass.
+        float left = smoothstep(.18f, .31f, -h.x + .19f * neck) * smoothstep(.21f, .31f, uv.y) * (1.f - smoothstep(.50f, .57f, uv.y));
+        float right = smoothstep(.1f, .23f, h.x) * smoothstep(.60f, .68f, uv.y) * (1.f - smoothstep(.80f, .85f, uv.y));
+        float shine = exp(-pow(abs(edge - .050f) * 84.f, 2.f)) * left + exp(-pow(abs(edge - .064f) * 82.f, 2.f)) * right;
+        c += float3(1, .72, .64) * shine * .89f;
+        c += float3(.97, .105, .094) * exp(-edge * 112.f);
+        c += float3(.53, .105, .09) * exp(-abs(edge - .029f) * 96.f) * smoothstep(.14f, .34f, h.y);
+    }
+    return quad_over(float4(c * cover, cover));
+}
+
+// One step of a history curve: from v1 at the left to v2 at the right, with the neighbours v0 and
+// v3 for a smooth curve through the readings. Below it, liquid; along it, a bright skin.
+fragment QuadFOut trace_fs(PULSE_IN) {
+    PULSE_CLIP
+    float2 size = q.rect.zw, p = pt - q.rect.xy;
+    // Each column belongs to one segment only, or the joins show as dots.
+    if (p.x < 0.0f || p.x >= size.x) discard_fragment();
+    float s = p.x / size.x;
+    float v1 = float(q.fill.x), v2 = float(q.fill.y), v0 = float(q.second_ink.x), v3 = float(q.second_ink.y);
+    float m1 = .5f * (v2 - v0), m2 = .5f * (v3 - v1), s2 = s * s, s3 = s2 * s;
+    float v = (2 * s3 - 3 * s2 + 1) * v1 + (s3 - 2 * s2 + s) * m1 + (-2 * s3 + 3 * s2) * v2 + (s3 - s2) * m2;
+    float dv = (6 * s2 - 6 * s) * v1 + (3 * s2 - 4 * s + 1) * m1 + (-6 * s2 + 6 * s) * v2 + (3 * s2 - 2 * s) * m2;
+    v = saturate(v);
+    float room = size.y - 3.0f;
+    float y = 1.5f + (1.0f - v) * room;
+    float slope = dv * room / size.x;
+    float d = (p.y - y) / sqrt(1.0f + slope * slope);
+    bool bone = float(q.second_ink.z) > 0.5f;
+    float3 skin = bone ? float3(0.55f, 0.49f, 0.46f) : float3(0.95f, 0.10f, 0.09f);
+    float3 top = bone ? float3(0.085f, 0.072f, 0.070f) : float3(0.40f, 0.008f, 0.018f);
+    float3 foot = bone ? float3(0.020f, 0.016f, 0.017f) : float3(0.055f, 0.0015f, 0.006f);
+    float line = saturate(1.1f - abs(d) / (2.0f * aa) * 0.75f);
+    float under = saturate(0.5f + d / (2.0f * aa));
+    float3 body = mix(top, foot, saturate((p.y - y) / max(size.y - y, 6.0f)));
+    body += skin * 0.18f * exp(-max(p.y - y, 0.0f) / 3.0f);
+    float a = max(line, under) * cover;
+    if (a <= 0.001f) discard_fragment();
+    float3 c = mix(body, skin, line);
+    return quad_over(float4(c * a, a));
+}
+"""
