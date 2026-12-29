@@ -85,6 +85,8 @@ CPU in the list is a thin line under the number, so the number stays readable.
   really closed: ui 0.0.26 keeps every closed window, about 62 MB each time.
 - The menu answers two questions, what uses the CPU and what uses the memory, with three apps each.
   It is built when opened, and its figures stand still while it is open.
+- In the menu the memory level is the window's parts, not a second bar. Cached is the quiet one, since
+  the figure above leaves it out. No alarm colours: swap turns bold only while there is pressure.
 - The menu bar has figures and one dot, no icon. The dot is memory pressure, since memory in use alone
   does not say whether the Mac is short of it. It sits after the memory figure, and its tooltip says it in words.
 - The menu bar item is never hidden or removed: macOS keeps four windows each time.

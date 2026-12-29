@@ -89,6 +89,8 @@ uint32_t pulse_untouched_s(void); // seconds since anyone touched this Mac's key
 void pulse_relax(void);           // gives unused heap pages back
 #define PULSE_SETTINGS 0xffffffffu // from pulse_chosen: Settings, not a process
 // First line: the menu bar text. Then "name\tfigure\tthousandths\tnote" for a vital, "pid\tname\tfigure" for an app.
+// Under Memory, one line of what it is made of: "parts", then "thousandths of total\tfigure" for App, Wired,
+// Compressed and Cached, then the swap figure. "–" is unknown. A note on Memory means pressure.
 void pulse_menu(const uint8_t *text, size_t len, uint32_t pressure); // pressure as in PulseSystem: the dot's colour
 void pulse_quit_on_close(uint32_t on);
 

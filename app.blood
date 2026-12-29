@@ -390,7 +390,7 @@ pub fn App.settle(mut a: App) {
 }
 
 /// The menu bar and its menu, laid out as native/pulse.h says: the figures, then CPU and memory, each
-/// with the three apps that use most of it.
+/// with the three apps that use most of it. Memory also says what it is made of.
 pub fn App.menu_text(a: App, paused: bool) -> str {
     if !a.ready { return "–" }
     let s = a.snap.system
@@ -400,10 +400,17 @@ pub fn App.menu_text(a: App, paused: bool) -> str {
     let pad = if a.cpu < 0.095 { "\u{2007}" } else { "" }
     let short = match a.settings.bar { .Dot => "", _ => if paused { "Paused" } else { match a.settings.bar { .Cpu => "$pad$cpu", .Memory => mem.clone(), _ => "$pad$cpu  $mem" } } }
     let state = match s.pressure { 2 => "Pressure is high", 4 => "Pressure is critical", _ => "" }
-    let full = if s.mem_total == 0 { 0.0 } else { a.used().to_f64() / s.mem_total.to_f64() }
+    let known = s.mem_total > 0
+    let total = std.num.max(s.mem_total, 1u64).to_f64()
+    let full = a.used().to_f64() / total
     let out = "$short\nCPU\t$cpu\t${fixed((a.cpu * 1000.0).to_f64(), 0)}\t${if paused { "Paused" } else { "" }}"
     out.push(top_rows(a, .Cpu))
-    out.push("\nMemory\t${fixed(a.used().to_f64() / 1073741824.0, 1)} of ${fixed(s.mem_total.to_f64() / 1073741824.0, 0)} GB\t${fixed(full * 1000.0, 0)}\t$state")
+    let of = if known { "${fixed(a.used().to_f64() / 1073741824.0, 1)} of ${fixed(s.mem_total.to_f64() / 1073741824.0, 0)} GB" } else { "–" }
+    out.push("\nMemory\t$of\t${fixed(full * 1000.0, 0)}\t$state")
+    let parts = [s.mem_app, s.mem_wired, s.mem_compressed, s.mem_cached]
+    out.push("\nparts")
+    for i in 0..parts.len { out.push("\t${fixed(parts[i].to_f64() / total * 1000.0, 0)}\t${if known { size_text(parts[i]) } else { "–" }}") }
+    out.push("\t${if known { size_text(s.swap_used) } else { "–" }}")
     out.push(top_rows(a, .Memory))
     out
 }

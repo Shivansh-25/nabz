@@ -341,10 +341,19 @@ test "the menu bar names the busiest apps, helpers included" {
     let t = a.menu_text(false)
     assert std.text.contains(t, "\nCPU\t50%\t500\t\n20\tBrowser\t51.0%\n30\tEditor\t9.0%")
     // Memory has its own three, biggest first.
-    assert std.text.contains(t, "\nMemory\t3.0 of 4 GB\t750\tPressure is high\n30\tEditor\t2.0 GB\n20\tBrowser\t1.0 GB")
+    assert std.text.contains(t, "\nMemory\t3.0 of 4 GB\t750\tPressure is high\nparts\t750\t3.0 GB\t0\t0 KB\t0\t0 KB\t0\t0 KB\t0 KB\n30\tEditor\t2.0 GB\n20\tBrowser\t1.0 GB")
     assert std.text.starts_with(t, "50%  3.0 GB\n")
     a.act(.Bar(.Memory))
     assert std.text.starts_with(a.menu_text(false), "3.0 GB\n") && std.text.starts_with(a.menu_text(true), "Paused\n")
     a.act(.Bar(.Dot))
     assert std.text.starts_with(a.menu_text(true), "\nCPU")
+}
+
+test "the menu says what memory is made of" {
+    let a = App {}
+    a.take(Snapshot { loads: [0.5], kinds: [""], system: System { mem_total: 24 << 30, mem_app: 6 << 30, mem_wired: 3 << 30, mem_compressed: 3 << 30, mem_cached: 12 << 30, swap_used: 1536 << 20 } })
+    assert std.text.contains(a.menu_text(false), "\nparts\t250\t6.0 GB\t125\t3.0 GB\t125\t3.0 GB\t500\t12.0 GB\t1.5 GB")
+    // No total, no figures and no dividing by it.
+    a.take(Snapshot { loads: [0.0], kinds: [""], system: System {} })
+    assert std.text.contains(a.menu_text(false), "\nMemory\t–\t0\t\nparts\t0\t–\t0\t–\t0\t–\t0\t–\t–")
 }
