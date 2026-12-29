@@ -2,14 +2,14 @@
 #import <AppKit/AppKit.h>
 #import <QuartzCore/CAMetalLayer.h>
 
-#include "pulse.h"
+#include "nabz.h"
 
 static void set_icon(void) {
     // The .app already has a multi-resolution icon. The bare binary has no resources.
     if ([NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleIconFile"]) return;
 
     static const unsigned char svg[] = {
-        #embed "../packaging/Pulse.svg"
+        #embed "../packaging/Nabz.svg"
     };
     @autoreleasepool {
         NSData *data = [NSData dataWithBytes:svg length:sizeof(svg)];
@@ -18,7 +18,7 @@ static void set_icon(void) {
     }
 }
 
-void pulse_set_dock_icon(void) {
+void nabz_set_dock_icon(void) {
     if (NSApp) {
         set_icon();
     } else {
@@ -32,14 +32,14 @@ static void lean_view(NSView *view) {
     for (NSView *child in view.subviews) lean_view(child);
 }
 
-// A third frame only helps a window that is always late. At 60 frames a second Pulse is not.
-void pulse_lean_window(void) {
+// A third frame only helps a window that is always late. At 60 frames a second Nabz is not.
+void nabz_lean_window(void) {
     if (!NSThread.isMainThread || !NSApp) return;
     for (NSWindow *window in NSApp.windows) lean_view(window.contentView);
 }
 
 // Main thread only. Answers "visible" whenever it cannot tell, so drawing never stops by mistake.
-uint32_t pulse_window_visible(void) {
+uint32_t nabz_window_visible(void) {
     if (!NSThread.isMainThread || !NSApp) return 1;
     @autoreleasepool {
         BOOL any = NO;

@@ -1,26 +1,26 @@
 /// Settings, and the keyboard as the window gets it.
-namespace pulse.shots
+namespace nabz.shots
 
-priv fn key(mut scene: ui.Scene<pulse.Msg>, mut sh: ui.Window, mut app: pulse.App, k: ui.KeyIn, mods: ui.Mods = ui.Mods {}) {
+priv fn key(mut scene: ui.Scene<nabz.Msg>, mut sh: ui.Window, mut app: nabz.App, k: ui.KeyIn, mods: ui.Mods = ui.Mods {}) {
     send(mut scene, mut sh, mut app, .Key { key: k, mods })
 }
 
 /// Types `s` one key at a time.
-priv fn keys(mut scene: ui.Scene<pulse.Msg>, mut sh: ui.Window, mut app: pulse.App, s: str) {
+priv fn keys(mut scene: ui.Scene<nabz.Msg>, mut sh: ui.Window, mut app: nabz.App, s: str) {
     for c in s.chars() { key(mut scene, mut sh, mut app, .Char { ch: c }) }
 }
 
-priv fn at(app: pulse.App) -> i64 {
+priv fn at(app: nabz.App) -> i64 {
     let .Some(pid) = app.picked else { return -1 }
     for i in 0..app.rows.len() { if app.rows[i].pid == pid { return i.to_i64() } }
     -1
 }
 
 test "vim: j k gg G Ctrl+D, and digits still pick tiles" {
-    let app = pulse.App { w: 1240.0, h: 820.0 }
+    let app = nabz.App { w: 1240.0, h: 820.0 }
     stage(mut app, "default")
     let sh = ui.Window.headless(.Dark)
-    let scene = ui.Scene.open<pulse.Msg>(2048, 1240.0, 820.0)
+    let scene = ui.Scene.open<nabz.Msg>(2048, 1240.0, 820.0)
     send(mut scene, mut sh, mut app, .Tick { now_ns: 16_666_667 })
     keys(mut scene, mut sh, mut app, "ggjjk")
     assert at(app) == 1
@@ -42,7 +42,7 @@ test "vim: j k gg G Ctrl+D, and digits still pick tiles" {
 }
 
 test "vim: l goes in, h comes out" {
-    let app = pulse.App { w: 1240.0, h: 820.0 }
+    let app = nabz.App { w: 1240.0, h: 820.0 }
     stage(mut app, "default")
     app.act(.OpenAll(false))
     app.pick(BROWSER)
@@ -57,10 +57,10 @@ test "vim: l goes in, h comes out" {
 }
 
 test "vim: E opens everything, then closes everything" {
-    let app = pulse.App { w: 1240.0, h: 820.0 }
+    let app = nabz.App { w: 1240.0, h: 820.0 }
     stage(mut app, "default")
     let sh = ui.Window.headless(.Dark)
-    let scene = ui.Scene.open<pulse.Msg>(2048, 1240.0, 820.0)
+    let scene = ui.Scene.open<nabz.Msg>(2048, 1240.0, 820.0)
     send(mut scene, mut sh, mut app, .Tick { now_ns: 16_666_667 })
     app.act(.OpenAll(false))
     scene.invalidate()
@@ -84,10 +84,10 @@ test "vim: E opens everything, then closes everything" {
 }
 
 test "vim: dd only asks, y answers, nothing forces" {
-    let app = pulse.App { w: 1240.0, h: 820.0 }
+    let app = nabz.App { w: 1240.0, h: 820.0 }
     stage(mut app, "default")
     let sh = ui.Window.headless(.Dark)
-    let scene = ui.Scene.open<pulse.Msg>(2048, 1240.0, 820.0)
+    let scene = ui.Scene.open<nabz.Msg>(2048, 1240.0, 820.0)
     send(mut scene, mut sh, mut app, .Tick { now_ns: 16_666_667 })
     app.pick(700)
     scene.invalidate()
@@ -117,10 +117,10 @@ test "vim: dd only asks, y answers, nothing forces" {
 }
 
 test "vim: / types into the search, Return goes back to the list, Esc clears" {
-    let app = pulse.App { w: 1240.0, h: 820.0 }
+    let app = nabz.App { w: 1240.0, h: 820.0 }
     stage(mut app, "default")
     let sh = ui.Window.headless(.Dark)
-    let scene = ui.Scene.open<pulse.Msg>(2048, 1240.0, 820.0)
+    let scene = ui.Scene.open<nabz.Msg>(2048, 1240.0, 820.0)
     send(mut scene, mut sh, mut app, .Tick { now_ns: 16_666_667 })
     keys(mut scene, mut sh, mut app, "/")
     assert !scene.focused().is_none()
@@ -135,16 +135,16 @@ test "vim: / types into the search, Return goes back to the list, Esc clears" {
 }
 
 test "choices survive a restart, nonsense does not" {
-    let a = pulse.App {}
-    a.restore([pulse.UNSET; 13])
-    assert a.settings == pulse.Settings {} && a.pace == 1 && a.lens == .Cpu && a.sort == .Cpu
+    let a = nabz.App {}
+    a.restore([nabz.UNSET; 13])
+    assert a.settings == nabz.Settings {} && a.pace == 1 && a.lens == .Cpu && a.sort == .Cpu
     a.act(.Pace(2))
     a.act(.Look(.Disk))
     a.act(.SortBy(.Write))
     a.act(.Choose(.Still, true))
     a.act(.Bar(.Memory))
     a.act(.BarPace(3))
-    let b = pulse.App {}
+    let b = nabz.App {}
     b.restore(a.prefs())
     assert b.pace == 2 && b.lens == .Disk && b.sort == .Write && b.settings.still && b.settings.bar == .Memory && b.settings.bar_pace == 3
     b.restore([99; 13])

@@ -40,7 +40,7 @@ and PID never move, new columns slot in beside them; P pauses, since Space press
 
 - No root, no helper tool, no kernel extension, nothing sent anywhere. The only thing changed on the
   Mac is the login item, and only when Open at login is clicked. Choices are kept in the app's own
-  preferences (`local.pulse.monitor`).
+  preferences (`local.nabz.monitor`).
 - Everything reads, except `native/end.m`. It is tested on processes it starts itself.
 - The × is in the row, and so is the answer: the first version kept it in the panel and it was not
   found. Cancel lands where × was, so a double click ends nothing. Rows hold still meanwhile.
@@ -50,7 +50,7 @@ and PID never move, new columns slot in beside them; P pauses, since Space press
 - Only the picked process is ended. Helpers are an unticked choice at the force step, limited to
   programs inside the app's bundle: a terminal's shells and what runs in them never count.
   The app goes first, or it would start its helpers again.
-- Refused: Pulse, other users' processes, everything when run as root, and the login session's own.
+- Refused: Nabz, other users' processes, everything when run as root, and the login session's own.
 - Other users' figures come from `/bin/ps` and network figures from `/usr/bin/nettop`, about every
   10 seconds (nettop with each reading in the Network view). They are killed if they hang.
 - Arguments are read for the picked process only. The environment is never read out,
@@ -90,7 +90,7 @@ CPU in the list is a thin line under the number, so the number stays readable.
 - The menu bar has figures and one dot, no icon. The dot is memory pressure, since memory in use alone
   does not say whether the Mac is short of it. It sits after the memory figure, and its tooltip says it in words.
 - The menu bar item is never hidden or removed: macOS keeps four windows each time.
-- The menu bar and the window have separate paces. Readings follow the menu bar while Pulse rests;
+- The menu bar and the window have separate paces. Readings follow the menu bar while Nabz rests;
   the window redraws on its own, slower beat, since a redraw is what costs memory.
 - Covered or minimised: no `ps` or `nettop`, no drawing.
   The first 3 seconds always draw, so a window opened behind others is complete.

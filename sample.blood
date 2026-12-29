@@ -1,5 +1,5 @@
-/// The readings, as the native sampler (native/pulse.h) lays them out. Read only by design.
-namespace pulse
+/// The readings, as the native sampler (native/nabz.h) lays them out. Read only by design.
+namespace nabz
 
 pub const MEASURED: u32 = 1
 pub const APP: u32 = 2
@@ -46,32 +46,32 @@ pub struct System {
 pub struct RawCore { busy: u64 = 0, total: u64 = 0, level: u32 = 0, kind: [u8; 12] = [0u8; 12] }
 
 pub shareable extern service Native {
-    fn sample(mut sys: System, mut cores: [RawCore], mut procs: [RawProc], slow: u32) -> i32 = "pulse_sample"
-    fn detail(pid: u32, start_us: u64, mut out: [u8]) -> i32 = "pulse_detail"
-    fn window_visible() -> u32 = "pulse_window_visible"
-    fn set_dock_icon() = "pulse_set_dock_icon"
-    fn lean_window() = "pulse_lean_window"
-    fn keep_window() = "pulse_keep_window"
-    fn window_state() -> u32 = "pulse_window_state"
-    fn show_window() = "pulse_show_window"
-    fn chosen() -> u32 = "pulse_chosen"
-    fn untouched_s() -> u32 = "pulse_untouched_s"
-    fn relax() = "pulse_relax"
+    fn sample(mut sys: System, mut cores: [RawCore], mut procs: [RawProc], slow: u32) -> i32 = "nabz_sample"
+    fn detail(pid: u32, start_us: u64, mut out: [u8]) -> i32 = "nabz_detail"
+    fn window_visible() -> u32 = "nabz_window_visible"
+    fn set_dock_icon() = "nabz_set_dock_icon"
+    fn lean_window() = "nabz_lean_window"
+    fn keep_window() = "nabz_keep_window"
+    fn window_state() -> u32 = "nabz_window_state"
+    fn show_window() = "nabz_show_window"
+    fn chosen() -> u32 = "nabz_chosen"
+    fn untouched_s() -> u32 = "nabz_untouched_s"
+    fn relax() = "nabz_relax"
     /// Stored for this app only. `fallback` when nothing is stored.
-    fn pref(key: [u8], fallback: i32) -> i32 = "pulse_pref"
-    fn set_pref(key: [u8], value: i32) = "pulse_set_pref"
+    fn pref(key: [u8], fallback: i32) -> i32 = "nabz_pref"
+    fn set_pref(key: [u8], value: i32) = "nabz_set_pref"
     /// As `App.login`.
-    fn login() -> u32 = "pulse_login"
-    fn set_login(on: u32) -> u32 = "pulse_set_login"
-    fn watch_launch() = "pulse_watch_launch"
-    fn quit_on_close(on: u32) = "pulse_quit_on_close"
-    fn menu(text: [u8], pressure: u32) = "pulse_menu"
-    fn can_end(pid: u32, start_us: u64) -> u32 = "pulse_can_end"
+    fn login() -> u32 = "nabz_login"
+    fn set_login(on: u32) -> u32 = "nabz_set_login"
+    fn watch_launch() = "nabz_watch_launch"
+    fn quit_on_close(on: u32) = "nabz_quit_on_close"
+    fn menu(text: [u8], pressure: u32) = "nabz_menu"
+    fn can_end(pid: u32, start_us: u64) -> u32 = "nabz_can_end"
     /// The one call that acts on another process. native/end.m lists what it refuses.
-    fn end(pid: u32, start_us: u64, force: u32) -> u32 = "pulse_end"
+    fn end(pid: u32, start_us: u64, force: u32) -> u32 = "nabz_end"
     /// Whether `pid` runs from inside the bundle of the app `app`.
-    fn is_helper(app: u32, app_start_us: u64, pid: u32, start_us: u64) -> u32 = "pulse_is_helper"
-    fn alive(pid: u32, start_us: u64) -> u32 = "pulse_alive"
+    fn is_helper(app: u32, app_start_us: u64, pid: u32, start_us: u64) -> u32 = "nabz_is_helper"
+    fn alive(pid: u32, start_us: u64) -> u32 = "nabz_alive"
 }
 
 /// Per second, in this order: bytes read, written, received and sent, then watts of CPU power.
@@ -97,7 +97,7 @@ pub struct Proc {
     pub threads: u32 = 0
     pub flags: u32 = 0
     pub role: u32 = 0
-    /// Why it cannot be ended, as PULSE_CANNOT_*. 0 when it can. Checked again before any signal.
+    /// Why it cannot be ended, as NABZ_CANNOT_*. 0 when it can. Checked again before any signal.
     pub can_end: u32 = 0
     pub name: str = ""
 }

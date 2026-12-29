@@ -1,9 +1,9 @@
 Package {
-    name: "pulse"
+    name: "nabz"
     version: "0.1.0"
-    entry: "pulse.main"
+    entry: "nabz.main"
     ffi: Ffi {
-        symbols: ["blood_mac_register_material", "pulse_sample", "pulse_detail", "pulse_window_visible", "pulse_set_dock_icon", "pulse_lean_window", "pulse_can_end", "pulse_end", "pulse_alive", "pulse_is_helper", "pulse_keep_window", "pulse_window_state", "pulse_show_window", "pulse_chosen", "pulse_untouched_s", "pulse_relax", "pulse_menu", "pulse_pref", "pulse_set_pref", "pulse_login", "pulse_watch_launch", "pulse_set_login", "pulse_quit_on_close"]
+        symbols: ["blood_mac_register_material", "nabz_sample", "nabz_detail", "nabz_window_visible", "nabz_set_dock_icon", "nabz_lean_window", "nabz_can_end", "nabz_end", "nabz_alive", "nabz_is_helper", "nabz_keep_window", "nabz_window_state", "nabz_show_window", "nabz_chosen", "nabz_untouched_s", "nabz_relax", "nabz_menu", "nabz_pref", "nabz_set_pref", "nabz_login", "nabz_watch_launch", "nabz_set_login", "nabz_quit_on_close"]
         macos: Link { c_sources: ["native/sampler.c", "native/dock.m", "native/end.m", "native/menu.m", "native/prefs.m"], c_flags: ["-std=c23", "-fobjc-arc", "-Wall", "-Wextra"], frameworks: ["AppKit", "IOKit", "CoreFoundation", "CoreGraphics", "QuartzCore", "Metal", "ServiceManagement"] }
     }
     toolchain: "0.0.26"

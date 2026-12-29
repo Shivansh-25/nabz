@@ -1,5 +1,5 @@
 /// Draws the window: cores as vessels, the process list, and the panel.
-namespace pulse
+namespace nabz
 
 priv const BG: u32 = 0x0b0809
 priv const BONE: u32 = 0xf4eae4
@@ -283,7 +283,7 @@ priv fn header(a: App, mut v: ui.View<Msg>, w: f32) {
         v.stack("wordmark", ui.Box { w: .Fixed(120.0), h: .Fixed(40.0) }) { mut v =>
             if a.liquid { let _ = v.paint_rect(drop_mark(ui.Rect.new(-2.0, 7.0, 24.0, 26.0), -1.0, 0.0)) }
             else { flat_drop(mut v, 0.0, 9.0, 22.0, -1.0) }
-            let _ = v.paint_text("Pulse", ui.PaintText { at: ui.Rect.new(26.0, 4.0, 94.0, 36.0), color: ink(BONE, 1.0), font: ui.Font.sized(27.0, SERIF) })
+            let _ = v.paint_text("Nabz", ui.PaintText { at: ui.Rect.new(26.0, 4.0, 94.0, 36.0), color: ink(BONE, 1.0), font: ui.Font.sized(27.0, SERIF) })
         }
         v.space()
         // The pace that runs, or Paused: always exactly one.
@@ -984,8 +984,8 @@ priv fn lens(a: App, mut v: ui.View<Msg>, w: f32, h: f32) {
             fact(mut v, "f1", "macOS itself, not in the list", "${rate_text(rest)}/s", w)
         }
         .Network => {
-            fact(mut v, "f0", "Received since Pulse opened", amount_text(s.net_in), w)
-            fact(mut v, "f1", "Sent since Pulse opened", amount_text(s.net_out), w)
+            fact(mut v, "f0", "Received since Nabz opened", amount_text(s.net_in), w)
+            fact(mut v, "f1", "Sent since Nabz opened", amount_text(s.net_out), w)
         }
         .Battery => {
             fact(mut v, "f0", if s.watts < 0.0 { "Going into the battery" } else { "Whole Mac, from the battery" }, if s.watts == 0.0 { "–" } else { watts_text(s.watts.abs()) }, w)
@@ -1063,10 +1063,10 @@ priv fn either(on: bool) -> u64 { if on { 1 } else { 0 } }
 
 priv fn settings(a: App, mut v: ui.View<Msg>, w: f32) {
     let s = a.settings
-    let login = match a.login { 2 => "Allow Pulse in System Settings, Login Items", 3 => "macOS refused. Move Pulse to Applications.", _ => "Straight into the menu bar, no window" }
+    let login = match a.login { 2 => "Allow Nabz in System Settings, Login Items", 3 => "macOS refused. Move Nabz to Applications.", _ => "Straight into the menu bar, no window" }
     choice(mut v, "bar", "Menu bar", "The dot is memory pressure", w, 48.0, [("Both", Msg.Bar(.Both)), ("CPU", Msg.Bar(.Cpu)), ("Mem", Msg.Bar(.Memory)), ("Dot", Msg.Bar(.Dot))], s.bar.index())
     choice(mut v, "barpace", "Menu bar refresh", "Slower while nobody touches the Mac", w, 42.0, [("2 s", Msg.BarPace(0)), ("5 s", Msg.BarPace(1)), ("10 s", Msg.BarPace(2)), ("30 s", Msg.BarPace(3))], s.bar_pace)
-    choice(mut v, "pace", "Window refresh", "While you use Pulse", w, 42.0, [("1 s", Msg.Pace(0)), ("2 s", Msg.Pace(1)), ("5 s", Msg.Pace(2))], a.pace)
+    choice(mut v, "pace", "Window refresh", "While you use Nabz", w, 42.0, [("1 s", Msg.Pace(0)), ("2 s", Msg.Pace(1)), ("5 s", Msg.Pace(2))], a.pace)
     choice(mut v, "rest", "While you use other apps", "Resting takes less memory and CPU", w, 58.0, [("Rest", Msg.Choose(.StayLive, false)), ("Live", Msg.Choose(.StayLive, true))], either(s.stay_live))
     choice(mut v, "still", "Liquid", "Still takes less memory and CPU", w, 58.0, [("Moves", Msg.Choose(.Still, false)), ("Still", Msg.Choose(.Still, true))], either(s.still))
     choice(mut v, "close", "Closing the window", "Cmd+Q always quits", w, 58.0, [("Hides", Msg.Choose(.QuitOnClose, false)), ("Quits", Msg.Choose(.QuitOnClose, true))], either(s.quit_on_close))
@@ -1147,7 +1147,7 @@ priv fn ending(a: App, mut v: ui.View<Msg>, pr: Proc, below: u32, w: f32) {
         v.row("end", ui.Box { w: .Fixed(w), h: .Fixed(38.0), align: .Center, gap: 10.0 }) { mut v =>
             if pr.can_end == 0 { button(mut v, "ask", "$verb…", 72.0, false, .End) }
             else {
-                let why = match pr.can_end { 1 => "This is Pulse. Close its window to quit.", 2 => "Belongs to macOS or another user, so Pulse leaves it alone.", 3 => "Ending this would log you out, so Pulse leaves it alone.", _ => "Has already ended." }
+                let why = match pr.can_end { 1 => "This is Nabz. Close its window to quit.", 2 => "Belongs to macOS or another user, so Nabz leaves it alone.", 3 => "Ending this would log you out, so Nabz leaves it alone.", _ => "Has already ended." }
                 v.text("why", fit(mut v, why, w, line), style(mut v, 11.5, ui.FACE_REGULAR, 0.55))
             }
         }

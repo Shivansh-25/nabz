@@ -1,6 +1,6 @@
-/// Pulse shows what the machine is doing and who is behind it. It only reads, except for ending a
+/// Nabz shows what the machine is doing and who is behind it. It only reads, except for ending a
 /// process the person picked and confirmed.
-namespace pulse
+namespace nabz
 
 /// What the window asks of the sampler. It sleeps on these between readings.
 @derive(Copy) pub enum Ask { Pace { ns: u64, slow: u32 }, Now, About { pid: u32, start_us: u64 } }
@@ -8,7 +8,7 @@ pub enum News { Reading(Snapshot), About(Detail) }
 
 /// The slowest anyone needs while another program covers the window.
 priv const COVERED: u64 = 10
-/// Pulse in front of an untouched Mac counts as unused after this many seconds.
+/// Nabz in front of an untouched Mac counts as unused after this many seconds.
 priv const LEFT_ALONE: u64 = 300
 /// Settings was chosen in the menu, not a process.
 priv const SETTINGS: u32 = 0xffffffff
@@ -17,11 +17,11 @@ pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, ui.WindowHost, Native, Skin, std.tasks.Tasks = std.tasks.PoolTasks } {
         let args = std.os.args()
         if args.len() > 0 {
-            if args[0] == "--render" { return pulse.shots.run(args.view_of()[1..args.len()]) }
+            if args[0] == "--render" { return nabz.shots.run(args.view_of()[1..args.len()]) }
             if args[0] == "--tree" { return print_tree(if args.len() > 1 { args[1].clone() } else { "" }) }
             // Finder may pass its own flags; anything a person types gets an answer.
             if args[0] == "--help" || args[0] == "-h" {
-                std.sys.Stdio.eprintln("Pulse, an activity monitor\n  pulse                 open the window\n  pulse --tree [QUERY]  print processes under the app that owns them\n  pulse --render SCENE  draw a made-up scene as raw BGRA")
+                std.sys.Stdio.eprintln("Nabz, an activity monitor\n  nabz                 open the window\n  nabz --tree [QUERY]  print processes under the app that owns them\n  nabz --render SCENE  draw a made-up scene as raw BGRA")
                 return 0
             }
         }
@@ -231,7 +231,7 @@ priv fn count_helpers(mut app: App) needs { Native } {
 priv fn window(asks: std.sync.Channel<Ask>, news: std.sync.Channel<News>) -> u8 needs { ui.WindowHost, Skin, Native } {
     let (w, h) = (1240.0f32, 820.0f32)
     Native.watch_launch()
-    let sh = ui.Window.open(w, h, "Pulse", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard { unified_toolbar: true, min_w_pt: 960.0, min_h_pt: 640.0 })
+    let sh = ui.Window.open(w, h, "Nabz", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard { unified_toolbar: true, min_w_pt: 960.0, min_h_pt: 640.0 })
     if !sh.is_open() { return 2 }
     defer sh.close()
     Native.set_dock_icon()
@@ -353,7 +353,7 @@ priv fn print_tree(query: str) -> u8 needs { Native, std.sys.Stdio, std.tasks.Ta
     let m = Meter.new()
     let _ = m.read(1)
     let _ = try { std.tasks.sleep(std.time.millis(1000))? } catch { std.tasks.Cancelled { .. } => return 1 }
-    let .Some(s) = m.read(1) else { std.sys.Stdio.eprintln("pulse: could not read the process table"); return 1 }
+    let .Some(s) = m.read(1) else { std.sys.Stdio.eprintln("nabz: could not read the process table"); return 1 }
     let app = App { query: query.clone() }
     app.take(move s)
     app.act(.OpenAll(true))

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build dist/Pulse.app for local use. Optionally wrap an existing release binary.
+# Build dist/Nabz.app for local use. Optionally wrap an existing release binary.
 # Usage: scripts/package.sh [release-binary]
 set -eu
 if [ "$#" -gt 1 ]; then
@@ -16,11 +16,11 @@ if [ -z "$version" ]; then
 fi
 
 mkdir -p dist
-stage=$(mktemp -d "$PWD/dist/.pulse.XXXXXXXX")
+stage=$(mktemp -d "$PWD/dist/.nabz.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
 trap 'exit 130' INT TERM HUP
-app="$stage/Pulse.app"
-exe="$app/Contents/MacOS/Pulse"
+app="$stage/Nabz.app"
+exe="$app/Contents/MacOS/Nabz"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 
 if [ "$#" = 1 ]; then
@@ -28,13 +28,13 @@ if [ "$#" = 1 ]; then
 else
     export BLOOD_CPU=generic MACOSX_DEPLOYMENT_TARGET=15.0
     blood pkg fetch --frozen
-    blood build pulse.main --release -o "$stage/binary"
+    blood build nabz.main --release -o "$stage/binary"
     install -m 755 "$stage/binary" "$exe"
 fi
 
-icons="$stage/Pulse.iconset"
+icons="$stage/Nabz.iconset"
 mkdir "$icons"
-sips -s format png packaging/Pulse.svg --out "$stage/master.png" >/dev/null
+sips -s format png packaging/Nabz.svg --out "$stage/master.png" >/dev/null
 for size in 16 32 128 256 512; do
     for scale in 1 2; do
         pixels=$((size * scale))
@@ -44,18 +44,18 @@ for size in 16 32 128 256 512; do
             --out "$icons/icon_${size}x${size}${suffix}.png" >/dev/null
     done
 done
-iconutil -c icns "$icons" -o "$app/Contents/Resources/Pulse.icns"
+iconutil -c icns "$icons" -o "$app/Contents/Resources/Nabz.icns"
 
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>CFBundleIdentifier</key><string>local.pulse.monitor</string>
-    <key>CFBundleName</key><string>Pulse</string>
-    <key>CFBundleDisplayName</key><string>Pulse</string>
-    <key>CFBundleExecutable</key><string>Pulse</string>
-    <key>CFBundleIconFile</key><string>Pulse.icns</string>
+    <key>CFBundleIdentifier</key><string>local.nabz.monitor</string>
+    <key>CFBundleName</key><string>Nabz</string>
+    <key>CFBundleDisplayName</key><string>Nabz</string>
+    <key>CFBundleExecutable</key><string>Nabz</string>
+    <key>CFBundleIconFile</key><string>Nabz.icns</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
     <key>CFBundleShortVersionString</key><string>$version</string>
@@ -72,9 +72,9 @@ codesign --force --sign - "$app"
 codesign --verify --strict "$app"
 
 # Two renames: the old app is only removed once the new one is in place.
-if [ -e dist/Pulse.app ]; then mv dist/Pulse.app "$stage/previous.app"; fi
-if ! mv "$app" dist/Pulse.app; then
-    if [ -e "$stage/previous.app" ]; then mv "$stage/previous.app" dist/Pulse.app; fi
+if [ -e dist/Nabz.app ]; then mv dist/Nabz.app "$stage/previous.app"; fi
+if ! mv "$app" dist/Nabz.app; then
+    if [ -e "$stage/previous.app" ]; then mv "$stage/previous.app" dist/Nabz.app; fi
     exit 1
 fi
-echo "Created $PWD/dist/Pulse.app"
+echo "Created $PWD/dist/Nabz.app"

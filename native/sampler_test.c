@@ -21,17 +21,17 @@
 #endif
 
 #define CAP 8192
-static pulse_proc procs[CAP];
-static pulse_core cores[MAX_CPUS];
-static pulse_system sys;
+static nabz_proc procs[CAP];
+static nabz_core cores[MAX_CPUS];
+static nabz_system sys;
 
 static int32_t sample(uint32_t slow) {
-    int32_t n = pulse_sample(&sys, cores, MAX_CPUS, procs, CAP, slow);
+    int32_t n = nabz_sample(&sys, cores, MAX_CPUS, procs, CAP, slow);
     assert(n > 0);
     return n;
 }
 
-static const pulse_proc *find(int32_t n, uint32_t pid) {
+static const nabz_proc *find(int32_t n, uint32_t pid) {
     for (int32_t i = 0; i < n; i++)
         if (procs[i].pid == pid) return &procs[i];
     return NULL;
@@ -142,9 +142,9 @@ static void expect_name(const char *path, const char *comm, const char *name, ui
 }
 
 static void test_names(void) {
-    expect_name("/Applications/Safari.app/Contents/MacOS/Safari", "Safari", "Safari", PULSE_APP);
+    expect_name("/Applications/Safari.app/Contents/MacOS/Safari", "Safari", "Safari", NABZ_APP);
     expect_name("/A/X.app/Contents/Frameworks/X Helper (GPU).app/Contents/MacOS/X Helper (GPU)", "X Helper (GPU)", "X Helper (GPU)", 0);
-    expect_name("/nowhere/Some App.app/Contents/MacOS/Electron", "Electron", "Some App", PULSE_APP);
+    expect_name("/nowhere/Some App.app/Contents/MacOS/Electron", "Electron", "Some App", NABZ_APP);
     expect_name("/A/X.app/Contents/Resources/tool", "tool", "tool", 0);
     expect_name("/usr/libexec/a-very-long-daemon-name", "a-very-long-daem", "a-very-long-daemon-name", 0);
     expect_name("", "kernel_task", "kernel_task", 0);
@@ -175,23 +175,23 @@ static uint32_t role_of(int argc, const char *const *strings) {
 #define ROLE(...) role_of(sizeof (const char *[]){__VA_ARGS__} / sizeof(char *), (const char *[]){__VA_ARGS__})
 
 static void test_args(void) {
-    assert(ROLE("h", "--type=renderer") == PULSE_ROLE_TAB);
-    assert(ROLE("h", "--type=renderer", "--extension-process") == PULSE_ROLE_EXTENSION);
-    assert(ROLE("h", "--type=gpu-process") == PULSE_ROLE_GPU);
-    assert(ROLE("h", "--type=utility", "--utility-sub-type=network.mojom.NetworkService") == PULSE_ROLE_NETWORK);
-    assert(ROLE("h", "--type=utility", "--utility-sub-type=storage.mojom.StorageService") == PULSE_ROLE_STORAGE);
-    assert(ROLE("h", "--type=utility", "--utility-sub-type=audio.mojom.AudioService") == PULSE_ROLE_AUDIO);
-    assert(ROLE("h", "--type=utility", "--utility-sub-type=video_capture.mojom.VideoCaptureService") == PULSE_ROLE_VIDEO);
-    assert(ROLE("h", "--type=utility") == PULSE_ROLE_UTILITY);
-    assert(ROLE("h", "--type=crashpad-handler") == PULSE_ROLE_CRASH);
-    assert(ROLE("h", "-v") == PULSE_ROLE_NONE);
+    assert(ROLE("h", "--type=renderer") == NABZ_ROLE_TAB);
+    assert(ROLE("h", "--type=renderer", "--extension-process") == NABZ_ROLE_EXTENSION);
+    assert(ROLE("h", "--type=gpu-process") == NABZ_ROLE_GPU);
+    assert(ROLE("h", "--type=utility", "--utility-sub-type=network.mojom.NetworkService") == NABZ_ROLE_NETWORK);
+    assert(ROLE("h", "--type=utility", "--utility-sub-type=storage.mojom.StorageService") == NABZ_ROLE_STORAGE);
+    assert(ROLE("h", "--type=utility", "--utility-sub-type=audio.mojom.AudioService") == NABZ_ROLE_AUDIO);
+    assert(ROLE("h", "--type=utility", "--utility-sub-type=video_capture.mojom.VideoCaptureService") == NABZ_ROLE_VIDEO);
+    assert(ROLE("h", "--type=utility") == NABZ_ROLE_UTILITY);
+    assert(ROLE("h", "--type=crashpad-handler") == NABZ_ROLE_CRASH);
+    assert(ROLE("h", "-v") == NABZ_ROLE_NONE);
 
     // The string after argc arguments is the environment and must be invisible.
     char buf[512];
     argv_iter it;
     const char *a;
     size_t len, n = procargs(buf, "/bin/x", 1, (const char *[]){"", "--type=renderer"}, 2);
-    assert(argv_open(buf, n, &it) && role_from_args(it) == PULSE_ROLE_NONE);
+    assert(argv_open(buf, n, &it) && role_from_args(it) == NABZ_ROLE_NONE);
     // A retitled process: argc reaches past what is left of argv into the environment.
     n = procargs(buf, "/bin/x", 4, (const char *[]){"title", "", "", "SECRET=1"}, 4);
     assert(argv_open(buf, n, &it));
@@ -216,7 +216,7 @@ static void test_capture(void) {
 // ---- live ----------------------------------------------------------------------------------------
 
 static void test_live(void) {
-    assert(sizeof(pulse_proc) == 168 && sizeof(pulse_core) == 32 && sizeof(pulse_system) == 176);
+    assert(sizeof(nabz_proc) == 168 && sizeof(nabz_core) == 32 && sizeof(nabz_system) == 176);
     int32_t n = sample(1);
     assert(sys.mem_total > 0 && sys.mem_app && sys.mem_wired && sys.mem_cached);
     assert(sys.mem_app + sys.mem_wired + sys.mem_compressed + sys.mem_cached + sys.mem_free == sys.mem_total);
@@ -227,25 +227,25 @@ static void test_live(void) {
     assert(sys.cores == (uint32_t)ncpu);
     for (uint32_t i = 0; i < sys.cores; i++) assert(cores[i].total > 0 && cores[i].busy <= cores[i].total);
 
-    const pulse_proc *me = find(n, (uint32_t)getpid());
-    assert(me && (me->flags & PULSE_MEASURED) && !(me->flags & (PULSE_COARSE | PULSE_APP)));
+    const nabz_proc *me = find(n, (uint32_t)getpid());
+    assert(me && (me->flags & NABZ_MEASURED) && !(me->flags & (NABZ_COARSE | NABZ_APP)));
     assert(me->ppid == (uint32_t)getppid() && me->uid == getuid() && me->threads >= 1 && me->mem > 0 && me->start_us);
     assert(me->name_len >= 12 && !memcmp(me->name, "sampler_test", 12));
-    const pulse_proc *init = find(n, 1);
+    const nabz_proc *init = find(n, 1);
     assert(init && init->name_len == 7 && !memcmp(init->name, "launchd", 7));
     if (getuid() != 0) {
-        assert((init->flags & (PULSE_MEASURED | PULSE_COARSE)) == (PULSE_MEASURED | PULSE_COARSE));
+        assert((init->flags & (NABZ_MEASURED | NABZ_COARSE)) == (NABZ_MEASURED | NABZ_COARSE));
         assert(init->cpu_ns && init->mem && init->cpu_at_ns >= sys.at_ns);
     }
     int measured = 0, coarse = 0, resp = 0, apps = 0, roles = 0;
     for (int32_t i = 0; i < n; i++) {
-        const pulse_proc *p = &procs[i];
+        const nabz_proc *p = &procs[i];
         assert(p->name_len <= 64 && (i == 0 || p->pid > procs[i - 1].pid));
         for (uint32_t c = 0; c < p->name_len; c++) assert(p->name[c] >= 0x20 && p->name[c] != 0x7F);
-        measured += !!(p->flags & PULSE_MEASURED);
-        coarse += !!(p->flags & PULSE_COARSE);
+        measured += !!(p->flags & NABZ_MEASURED);
+        coarse += !!(p->flags & NABZ_COARSE);
         resp += !!p->resp;
-        apps += !!(p->flags & PULSE_APP);
+        apps += !!(p->flags & NABZ_APP);
         roles += !!p->role;
     }
     printf("procs %d, measured %d (coarse %d), with resp %d, apps %d, with role %d\n", n, measured, coarse, resp, apps, roles);
@@ -255,7 +255,7 @@ static void test_live(void) {
     init = find(n, 1);
     assert(init && (getuid() == 0 || init->cpu_at_ns == at));
     // a small buffer truncates
-    assert(pulse_sample(&sys, cores, 2, procs, 3, 0) == 3 && sys.cores == 2);
+    assert(nabz_sample(&sys, cores, 2, procs, 3, 0) == 3 && sys.cores == 2);
 }
 
 static atomic_bool spinning;
@@ -271,10 +271,10 @@ static void test_cpu(void) {
     assert(pthread_create(&t, NULL, spin, (void *)(uintptr_t)QOS_CLASS_USER_INTERACTIVE) == 0);
     usleep(50000);
     int32_t n = sample(0);
-    pulse_proc a = *find(n, (uint32_t)getpid());
+    nabz_proc a = *find(n, (uint32_t)getpid());
     usleep(800000);
     n = sample(0);
-    pulse_proc b = *find(n, (uint32_t)getpid());
+    nabz_proc b = *find(n, (uint32_t)getpid());
     atomic_store(&spinning, false);
     pthread_join(t, NULL);
     double pct = 100.0 * (double)(b.cpu_ns - a.cpu_ns) / (double)(b.cpu_at_ns - a.cpu_at_ns);
@@ -312,7 +312,7 @@ static void stop_child(child c) {
 }
 
 static void test_privacy(void) {
-    static const char marker[] = "PULSE_SECRET_MARKER";
+    static const char marker[] = "NABZ_SECRET_MARKER";
     assert(setenv(marker, "hunter2-do-not-show", 1) == 0);
     char self[4096], dir[4096], path[8192];
     uint32_t size = sizeof self;
@@ -328,22 +328,22 @@ static void test_privacy(void) {
         for (int empty = 0; empty < 2; empty++) {
             child c = start_child(path, (char *[]){empty ? "" : "zero", "--child", "--type=renderer", "--extension-process", "two words", "", "end", NULL});
             int32_t n = sample(0);
-            const pulse_proc *p = find(n, (uint32_t)c.pid);
-            assert(p && p->role == PULSE_ROLE_EXTENSION);
+            const nabz_proc *p = find(n, (uint32_t)c.pid);
+            assert(p && p->role == NABZ_ROLE_EXTENSION);
             size_t got = read_procargs(c.pid, raw, argmax());
             assert(got && contains((uint8_t *)raw, got, marker)); // otherwise this test proves nothing
             uint8_t out[8192];
-            int32_t len = pulse_detail(p->pid, p->start_us, out, sizeof out);
+            int32_t len = nabz_detail(p->pid, p->start_us, out, sizeof out);
             assert(len > 0 && !contains(out, (size_t)len, marker) && !contains(out, (size_t)len, "hunter2"));
             const char *args = (const char *)out + strlen((const char *)out) + 1;
             const char *want = empty ? " --child --type=renderer --extension-process two words  end"
                                      : "zero --child --type=renderer --extension-process two words  end";
             size_t args_len = (size_t)len - (size_t)(args - (const char *)out);
             assert(args_len == strlen(want) && !memcmp(args, want, args_len));
-            assert(pulse_detail(p->pid, p->start_us + 1, out, sizeof out) == 0);
+            assert(nabz_detail(p->pid, p->start_us + 1, out, sizeof out) == 0);
             for (size_t cap = 0; cap < (size_t)len + 2; cap++) {
                 uint8_t small[8192];
-                int32_t m = pulse_detail(p->pid, p->start_us, small, cap);
+                int32_t m = nabz_detail(p->pid, p->start_us, small, cap);
                 assert(m >= 0 && (size_t)m <= cap && !memcmp(small, out, (size_t)m));
             }
             stop_child(c);
@@ -387,9 +387,9 @@ static void test_stability(void) {
     for (int i = 0; i < 300; i++) {
         if (i % 25 == 0) ps_last_ns = 0; // force a ps run
         int32_t n = sample(1);
-        const pulse_proc *me = find(n, (uint32_t)getpid());
+        const nabz_proc *me = find(n, (uint32_t)getpid());
         uint8_t out[512];
-        assert(me && pulse_detail(me->pid, me->start_us, out, sizeof out) > 0);
+        assert(me && nabz_detail(me->pid, me->start_us, out, sizeof out) > 0);
         if (i == 50) { mem = footprint(); fds = fd_count(); ports = port_count(); refs = host_refs(); }
     }
     printf("over samples 50..300: footprint %.2f -> %.2f MB, fds %d -> %d, ports %d -> %d, host refs %u -> %u\n",
@@ -425,7 +425,7 @@ static void show_cores(void) {
     };
     for (size_t r = 0; r < 3; r++) {
         pthread_t t[16];
-        pulse_core a[MAX_CPUS];
+        nabz_core a[MAX_CPUS];
         atomic_store(&spinning, true);
         for (int i = 0; i < runs[r].threads; i++) pthread_create(&t[i], NULL, spin, (void *)(uintptr_t)runs[r].qos);
         usleep(500000);
@@ -443,7 +443,7 @@ static void show_cores(void) {
 }
 
 static int by_mem(const void *a, const void *b) {
-    uint64_t x = ((const pulse_proc *)a)->mem, y = ((const pulse_proc *)b)->mem;
+    uint64_t x = ((const nabz_proc *)a)->mem, y = ((const nabz_proc *)b)->mem;
     return x > y ? -1 : x < y;
 }
 

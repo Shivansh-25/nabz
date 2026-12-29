@@ -1,5 +1,5 @@
 /// Who belongs to whom. Pure: no system access, so tests feed it made-up processes.
-namespace pulse
+namespace nabz
 
 /// Owner follows the app macOS holds responsible when launchd is only the technical parent.
 /// Launch is the kernel's parent chain, unchanged. Flat has no nesting.

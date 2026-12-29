@@ -1,52 +1,52 @@
-# Pulse
+# Nabz
 
 An activity monitor for macOS: every core, memory pressure, disk, network, battery, and a
 process tree that puts helpers under the app that owns them. It can also end a process.
 Written in Blood.
 
-![Pulse showing 15 cores, the vitals and the process tree, with made-up data](docs/pulse.png)
+![Nabz showing 15 cores, the vitals and the process tree, with made-up data](docs/nabz.png)
 
 ## Install
 
 Apple silicon only. Built for macOS 15 or later, but only tested on macOS 27.
 
-1. Download `Pulse-<version>.dmg` from [Releases](https://github.com/Shivansh-25/pulse/releases).
-2. Open it and drag Pulse to Applications.
+1. Download `Nabz-<version>.dmg` from [Releases](https://github.com/Shivansh-25/nabz/releases).
+2. Open it and drag Nabz to Applications.
 
-Pulse is not notarised by Apple, so macOS blocks it the first time:
+Nabz is not notarised by Apple, so macOS blocks it the first time:
 
-1. Open Pulse from Applications. When macOS says it cannot open it, click **Done**.
+1. Open Nabz from Applications. When macOS says it cannot open it, click **Done**.
 2. Open **System Settings > Privacy & Security** and scroll down to **Security**.
-3. Next to the message about Pulse, click **Open Anyway**. The button stays for about an hour.
+3. Next to the message about Nabz, click **Open Anyway**. The button stays for about an hour.
 4. Confirm in the window that appears, with your password or Touch ID if asked.
 
 After that it opens normally.
 
-Or skip those steps with one command in Terminal, after dragging Pulse to Applications:
+Or skip those steps with one command in Terminal, after dragging Nabz to Applications:
 
-    xattr -dr com.apple.quarantine /Applications/Pulse.app
+    xattr -dr com.apple.quarantine /Applications/Nabz.app
 
-It removes the "downloaded from the internet" mark from Pulse only, so macOS no longer checks it at first launch.
+It removes the "downloaded from the internet" mark from Nabz only, so macOS no longer checks it at first launch.
 Use it only on a copy from the Releases page, and check the download first.
 
 To check the download, get the `.sha256` file too and run this in the folder that has both:
 
-    shasum -a 256 -c Pulse-<version>.dmg.sha256
+    shasum -a 256 -c Nabz-<version>.dmg.sha256
 
 ## Run
 
-    open dist/Pulse.app
+    open dist/Nabz.app
 
 In a terminal:
 
-    dist/Pulse.app/Contents/MacOS/Pulse --tree Ardia
+    dist/Nabz.app/Contents/MacOS/Nabz --tree Ardia
 
 ## Build
 
 Needs Blood 0.0.26 and Apple's command line tools.
 
-    scripts/package.sh     # dist/Pulse.app, ad-hoc signed
-    scripts/dmg.sh         # dist/Pulse-<version>.dmg and its checksum, from that app
+    scripts/package.sh     # dist/Nabz.app, ad-hoc signed
+    scripts/dmg.sh         # dist/Nabz-<version>.dmg and its checksum, from that app
     blood check . && blood test .
 
 `native/sampler_test.c` and `native/end_test.m` test the native parts. Each says how to build it.
@@ -106,17 +106,17 @@ Or pick it and press Cmd+Delete, then Return. A row without × cannot be ended.
 An app gets the same request as Cmd+Q, so it can still ask you to save.
 If it is still there after 3 seconds, the right side offers to force it, which loses unsaved work.
 "Also force its helpers" adds only programs inside that app's own bundle.
-Pulse refuses to end itself, other users' processes, and those your login session needs.
+Nabz refuses to end itself, other users' processes, and those your login session needs.
 
 ## Menu bar and resting
 
-The menu bar shows CPU and memory in use for as long as Pulse runs, and a dot for memory pressure:
+The menu bar shows CPU and memory in use for as long as Nabz runs, and a dot for memory pressure:
 green is normal, yellow high, red critical. Its menu has both with a level, shows what memory is made of
 and how much is swapped to disk,
-and the three apps using most of each; click one to see it in the window. Closing the window (red button, Cmd+W) leaves Pulse there,
+and the three apps using most of each; click one to see it in the window. Closing the window (red button, Cmd+W) leaves Nabz there,
 unless you chose Quits. Cmd+Q always quits.
 
-While Pulse is the app you are using, the liquid moves and the pace is the one you chose. Otherwise
+While Nabz is the app you are using, the liquid moves and the pace is the one you chose. Otherwise
 it rests: a redraw every 5 seconds, every 10 after a minute, every 30 after ten minutes, and no
 animation. The menu bar keeps its own pace, and slows the same way once nobody touches the Mac. The footer says so. A Mac nobody has touched for 5 minutes counts as unused too.
 

@@ -13,7 +13,7 @@
 #error "the tests are asserts"
 #endif
 
-static char self[4096], dir[] = "/tmp/pulse-end-test.XXXXXX";
+static char self[4096], dir[] = "/tmp/nabz-end-test.XXXXXX";
 
 static uint64_t start_of(pid_t pid) {
     struct kinfo_proc k;
@@ -62,25 +62,25 @@ int main(int argc, char **argv) {
     assert(_NSGetExecutablePath(self, &n) == 0 && mkdtemp(dir));
 
     // Refused: this process, pid 0 and 1, root's, and anything whose start time does not match.
-    assert(pulse_can_end((uint32_t)getpid(), start_of(getpid())) == PULSE_CANNOT_SELF);
-    assert(pulse_can_end(0, 0) == PULSE_CANNOT_SYSTEM && pulse_can_end(1, start_of(1)) == PULSE_CANNOT_SYSTEM);
+    assert(nabz_can_end((uint32_t)getpid(), start_of(getpid())) == NABZ_CANNOT_SELF);
+    assert(nabz_can_end(0, 0) == NABZ_CANNOT_SYSTEM && nabz_can_end(1, start_of(1)) == NABZ_CANNOT_SYSTEM);
 
     pid_t a = child(self, "wait");
     uint64_t t = start_of(a);
-    assert(pulse_alive((uint32_t)a, t) && pulse_can_end((uint32_t)a, t) == PULSE_CAN_END);
-    assert(pulse_end((uint32_t)a, t + 1, 1) == PULSE_END_GONE && pulse_alive((uint32_t)a, t)); // a reused pid
-    assert(pulse_end((uint32_t)a, t, 0) == PULSE_END_SENT);
+    assert(nabz_alive((uint32_t)a, t) && nabz_can_end((uint32_t)a, t) == NABZ_CAN_END);
+    assert(nabz_end((uint32_t)a, t + 1, 1) == NABZ_END_GONE && nabz_alive((uint32_t)a, t)); // a reused pid
+    assert(nabz_end((uint32_t)a, t, 0) == NABZ_END_SENT);
     usleep(100000);
-    assert(!pulse_alive((uint32_t)a, t)); // a zombie until waited for
+    assert(!nabz_alive((uint32_t)a, t)); // a zombie until waited for
     assert(ended_by(a, SIGTERM));
-    assert(pulse_end((uint32_t)a, t, 1) == PULSE_END_GONE);
+    assert(nabz_end((uint32_t)a, t, 1) == NABZ_END_GONE);
 
     pid_t deaf = child(self, "deaf");
     t = start_of(deaf);
-    assert(pulse_end((uint32_t)deaf, t, 0) == PULSE_END_SENT);
+    assert(nabz_end((uint32_t)deaf, t, 0) == NABZ_END_SENT);
     usleep(300000);
-    assert(pulse_alive((uint32_t)deaf, t));
-    assert(pulse_end((uint32_t)deaf, t, 1) == PULSE_END_SENT && ended_by(deaf, SIGKILL));
+    assert(nabz_alive((uint32_t)deaf, t));
+    assert(nabz_end((uint32_t)deaf, t, 1) == NABZ_END_SENT && ended_by(deaf, SIGKILL));
 
     // Helpers: what runs from inside the bundle, whoever started it. Nothing beside it.
     pid_t app = child(copy("One.app/Contents/MacOS/One"), "wait");
@@ -89,13 +89,13 @@ int main(int argc, char **argv) {
     pid_t twin = child(copy("One.app.old/One"), "wait");
     pid_t two = child(copy("Two.app/Contents/MacOS/Two"), "wait");
     uint64_t at = start_of(app);
-#define HELPER(of, of_t, p) pulse_is_helper((uint32_t)(of), of_t, (uint32_t)(p), start_of(p))
+#define HELPER(of, of_t, p) nabz_is_helper((uint32_t)(of), of_t, (uint32_t)(p), start_of(p))
     assert(HELPER(app, at, in) == 1);
     assert(HELPER(app, at, app) == 0 && HELPER(app, at, shell) == 0 && HELPER(app, at, twin) == 0 && HELPER(app, at, two) == 0);
     assert(HELPER(in, start_of(in), app) == 0);   // a helper does not own its app
     assert(HELPER(shell, start_of(shell), app) == 0 && HELPER(app, at + 1, in) == 0);
     pid_t all[] = {app, in, shell, twin, two};
-    for (size_t i = 0; i < 5; i++) assert(pulse_end((uint32_t)all[i], start_of(all[i]), 1) == PULSE_END_SENT && ended_by(all[i], SIGKILL));
+    for (size_t i = 0; i < 5; i++) assert(nabz_end((uint32_t)all[i], start_of(all[i]), 1) == NABZ_END_SENT && ended_by(all[i], SIGKILL));
 
     @autoreleasepool { [NSFileManager.defaultManager removeItemAtPath:@(dir) error:nil]; }
     puts("all ending tests passed");

@@ -1,27 +1,27 @@
 /// The list under a real pointer: which control a click reaches, by position in a 1240 by 820 window.
-namespace pulse.shots
+namespace nabz.shots
 
 priv const ZED_Y: f32 = 330.0
 priv const CROSS_X: f32 = 883.0
 priv const QUIT_X: f32 = 798.0
 
-priv fn send(mut scene: ui.Scene<pulse.Msg>, mut sh: ui.Window, mut app: pulse.App, e: ui.Input) {
-    scene.input_with(mut app, e, pulse.draw) { mut a, move msg, move cmds => a.act(msg); pulse.follow(mut a, mut cmds); move cmds }
+priv fn send(mut scene: ui.Scene<nabz.Msg>, mut sh: ui.Window, mut app: nabz.App, e: ui.Input) {
+    scene.input_with(mut app, e, nabz.draw) { mut a, move msg, move cmds => a.act(msg); nabz.follow(mut a, mut cmds); move cmds }
     scene.invalidate()
-    let _ = scene.step_with(app, mut sh, ui.OutlineText {}, pulse.draw)
+    let _ = scene.step_with(app, mut sh, ui.OutlineText {}, nabz.draw)
 }
 
-priv fn click(mut scene: ui.Scene<pulse.Msg>, mut sh: ui.Window, mut app: pulse.App, x: f32, y: f32) {
+priv fn click(mut scene: ui.Scene<nabz.Msg>, mut sh: ui.Window, mut app: nabz.App, x: f32, y: f32) {
     send(mut scene, mut sh, mut app, .Move { x, y })
     send(mut scene, mut sh, mut app, .Down { x, y })
     send(mut scene, mut sh, mut app, .Up { x, y })
 }
 
 test "clicking × in a row asks, a second click there takes it back, Quit answers" {
-    let app = pulse.App { w: 1240.0, h: 820.0 }
+    let app = nabz.App { w: 1240.0, h: 820.0 }
     stage(mut app, "default")
     let sh = ui.Window.headless(.Dark)
-    let scene = ui.Scene.open<pulse.Msg>(2048, 1240.0, 820.0)
+    let scene = ui.Scene.open<nabz.Msg>(2048, 1240.0, 820.0)
     send(mut scene, mut sh, mut app, .Tick { now_ns: 16_666_667 })
     click(mut scene, mut sh, mut app, CROSS_X, ZED_Y)
     assert app.ending.stage == .Ask && app.ending.pid == 700 && app.ending.in_row
@@ -35,24 +35,24 @@ test "clicking × in a row asks, a second click there takes it back, Quit answer
 }
 
 test "a row still picks, and one that cannot be ended has no ×" {
-    let app = pulse.App { w: 1240.0, h: 820.0 }
+    let app = nabz.App { w: 1240.0, h: 820.0 }
     stage(mut app, "default")
     let sh = ui.Window.headless(.Dark)
-    let scene = ui.Scene.open<pulse.Msg>(2048, 1240.0, 820.0)
+    let scene = ui.Scene.open<nabz.Msg>(2048, 1240.0, 820.0)
     send(mut scene, mut sh, mut app, .Tick { now_ns: 16_666_667 })
     click(mut scene, mut sh, mut app, 400.0, ZED_Y)
     assert app.picked == .Some(700) && app.ending.stage == .Idle
     for i in 0..app.snap.procs.len() { app.snap.procs[i].can_end = 2 }
-    click(mut scene, mut sh, mut app, CROSS_X, ZED_Y + pulse.ROW_H)
+    click(mut scene, mut sh, mut app, CROSS_X, ZED_Y + nabz.ROW_H)
     assert app.ending.stage == .Idle
     assert app.picked is .Some(pid) && pid != 700
 }
 
 test "keys reach the list as the window delivers them, and the last row is whole after G" {
-    let app = pulse.App { w: 1240.0, h: 400.0 }
+    let app = nabz.App { w: 1240.0, h: 400.0 }
     stage(mut app, "default")
     let sh = ui.Window.headless(.Dark)
-    let scene = ui.Scene.open<pulse.Msg>(2048, 1240.0, 400.0)
+    let scene = ui.Scene.open<nabz.Msg>(2048, 1240.0, 400.0)
     send(mut scene, mut sh, mut app, .Tick { now_ns: 16_666_667 })
     send(mut scene, mut sh, mut app, .Key { key: .Char { ch: 'g' } })
     send(mut scene, mut sh, mut app, .Key { key: .Char { ch: 'g' } })

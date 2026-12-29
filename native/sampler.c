@@ -1,7 +1,7 @@
-// The sampler behind pulse.h. Strictly read-only: it never signals, changes or writes to any process.
+// The sampler behind nabz.h. Strictly read-only: it never signals, changes or writes to any process.
 // (The one exception to "never signals" is its own ps or nettop child, if that overruns.)
 #define __STDC_WANT_LIB_EXT1__ 1 // memset_s
-#include "pulse.h"
+#include "nabz.h"
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
@@ -145,17 +145,17 @@ static uint32_t role_from_args(argv_iter it) {
         else if (n > 19 && memcmp(a, sub_key, 19) == 0) strlcpy(sub, a + 19, sizeof sub);
         else if (arg_is(a, n, "--extension-process")) extension = true;
     }
-    if (!strcmp(type, "renderer")) return extension ? PULSE_ROLE_EXTENSION : PULSE_ROLE_TAB;
-    if (!strcmp(type, "gpu-process")) return PULSE_ROLE_GPU;
-    if (!strcmp(type, "crashpad-handler")) return PULSE_ROLE_CRASH;
+    if (!strcmp(type, "renderer")) return extension ? NABZ_ROLE_EXTENSION : NABZ_ROLE_TAB;
+    if (!strcmp(type, "gpu-process")) return NABZ_ROLE_GPU;
+    if (!strcmp(type, "crashpad-handler")) return NABZ_ROLE_CRASH;
     if (!strcmp(type, "utility")) {
-        if (strstr(sub, "network")) return PULSE_ROLE_NETWORK;
-        if (strstr(sub, "storage")) return PULSE_ROLE_STORAGE;
-        if (strstr(sub, "audio")) return PULSE_ROLE_AUDIO;
-        if (strstr(sub, "video")) return PULSE_ROLE_VIDEO;
-        return PULSE_ROLE_UTILITY;
+        if (strstr(sub, "network")) return NABZ_ROLE_NETWORK;
+        if (strstr(sub, "storage")) return NABZ_ROLE_STORAGE;
+        if (strstr(sub, "audio")) return NABZ_ROLE_AUDIO;
+        if (strstr(sub, "video")) return NABZ_ROLE_VIDEO;
+        return NABZ_ROLE_UTILITY;
     }
-    return PULSE_ROLE_NONE;
+    return NABZ_ROLE_NONE;
 }
 
 // ---- identity of a process (computed once) -------------------------------------------------------
@@ -215,7 +215,7 @@ static void name_from_path(const char *path, const char *comm, entry *e) {
             name = path + stem;
             len = stem_len;
             const char *outer = strstr(path, ".app/");
-            if (outer == path + stem_end) e->flags |= PULSE_APP; // no enclosing bundle
+            if (outer == path + stem_end) e->flags |= NABZ_APP; // no enclosing bundle
         }
     }
     e->name_len = (uint32_t)clean_append(e->name, 0, sizeof e->name, name, len, NULL);
@@ -246,10 +246,10 @@ static void identify(entry *e, uint32_t uid) {
         if (n && argv_open(args, n, &it)) e->role = role_from_args(it);
         if (n) memset_s(args, args_cap, 0, n); // it held the environment
     }
-    if (e->role == PULSE_ROLE_NONE) {
+    if (e->role == NABZ_ROLE_NONE) {
         const char *slash = strrchr(path, '/');
-        if (strstr(slash ? slash + 1 : e->comm, "crashpad_handler")) e->role = PULSE_ROLE_CRASH;
-        else if (strstr(path, ".xpc/")) e->role = PULSE_ROLE_XPC;
+        if (strstr(slash ? slash + 1 : e->comm, "crashpad_handler")) e->role = NABZ_ROLE_CRASH;
+        else if (strstr(path, ".xpc/")) e->role = NABZ_ROLE_XPC;
     }
 }
 
@@ -421,7 +421,7 @@ static bool parse_net_line(const char *s, const char *end, uint32_t *pid, uint64
 }
 
 // nettop reports the connections that are open now, so a process's figure drops when one closes.
-// Only growth is added up. What the first look finds was sent before Pulse was watching.
+// Only growth is added up. What the first look finds was sent before Nabz was watching.
 static uint64_t grown_by(uint64_t now, uint64_t was) { return now > was ? now - was : 0; }
 
 // entries must be sorted by pid. Totals only: never addresses or host names (-n also keeps it off DNS).
@@ -488,7 +488,7 @@ static ssize_t process_table(const struct kinfo_proc **out) {
     return -1;
 }
 
-static int32_t sample_processes(pulse_proc *procs, size_t proc_cap, uint32_t slow) {
+static int32_t sample_processes(nabz_proc *procs, size_t proc_cap, uint32_t slow) {
     static entry *tables[2];
     static order *sorted;
     static size_t table_cap, previous;
@@ -542,20 +542,20 @@ static int32_t sample_processes(pulse_proc *procs, size_t proc_cap, uint32_t slo
     for (size_t i = 0; i < written; i++) {
         const struct kinfo_proc *k = &table[sorted[i].index];
         const entry *e = &entries[i];
-        pulse_proc *p = &procs[i];
-        *p = (pulse_proc){.pid = e->pid, .ppid = (uint32_t)k->kp_eproc.e_ppid, .resp = e->resp,
+        nabz_proc *p = &procs[i];
+        *p = (nabz_proc){.pid = e->pid, .ppid = (uint32_t)k->kp_eproc.e_ppid, .resp = e->resp,
                           .uid = k->kp_eproc.e_ucred.cr_uid, .start_us = e->start_us,
                           .flags = e->flags, .role = e->role, .name_len = e->name_len};
         memcpy(p->name, e->name, e->name_len);
-        if (k->kp_proc.p_stat == SZOMB) { p->flags |= PULSE_ZOMBIE; continue; }
+        if (k->kp_proc.p_stat == SZOMB) { p->flags |= NABZ_ZOMBIE; continue; }
         struct rusage_info_v6 r;
         uint64_t at = now_ns();
         if (proc_pid_rusage((int)e->pid, RUSAGE_INFO_V6, (rusage_info_t *)&r) != 0) { unmeasured = true; continue; }
-        p->flags |= PULSE_MEASURED;
+        p->flags |= NABZ_MEASURED;
         p->cpu_ns = ticks_to_ns(r.ri_user_time + r.ri_system_time, tb.numer, tb.denom);
         p->cpu_at_ns = at;
         p->mem = r.ri_phys_footprint;
-        p->flags |= PULSE_DISK;
+        p->flags |= NABZ_DISK;
         p->disk_read = r.ri_diskio_bytesread;
         p->disk_write = r.ri_diskio_byteswritten;
         p->energy_nj = r.ri_energy_nj;
@@ -567,11 +567,11 @@ static int32_t sample_processes(pulse_proc *procs, size_t proc_cap, uint32_t slo
     if (slow && unmeasured) refresh_coarse(entries, count);
     if (slow) refresh_net(entries, count, slow > 1 ? NET_EVERY_NS : NET_IDLE_NS);
     for (size_t i = 0; i < written; i++) {
-        pulse_proc *p = &procs[i];
+        nabz_proc *p = &procs[i];
         const entry *e = &entries[i];
-        if (net_read_ns) { p->flags |= PULSE_NET; p->net_in = e->net_in; p->net_out = e->net_out; }
-        if ((p->flags & (PULSE_MEASURED | PULSE_ZOMBIE)) || !e->coarse_at) continue;
-        p->flags |= PULSE_MEASURED | PULSE_COARSE;
+        if (net_read_ns) { p->flags |= NABZ_NET; p->net_in = e->net_in; p->net_out = e->net_out; }
+        if ((p->flags & (NABZ_MEASURED | NABZ_ZOMBIE)) || !e->coarse_at) continue;
+        p->flags |= NABZ_MEASURED | NABZ_COARSE;
         p->cpu_ns = e->coarse_ns;
         p->cpu_at_ns = e->coarse_at;
         p->mem = e->coarse_mem;
@@ -675,7 +675,7 @@ static mach_port_t host_port(void) {
     return host;
 }
 
-static uint32_t sample_cores(pulse_core *cores, size_t cap) {
+static uint32_t sample_cores(nabz_core *cores, size_t cap) {
     static core_map map[MAX_CPUS];
     static size_t mapped;
     static uint32_t previous[MAX_CPUS][CPU_STATE_MAX];
@@ -691,7 +691,7 @@ static uint32_t sample_cores(pulse_core *cores, size_t cap) {
     for (size_t i = 0; i < n; i++) {
         for (int s = 0; s < CPU_STATE_MAX; s++) widen(&sum[i][s], &previous[i][s], load[i].cpu_ticks[s]);
         uint64_t busy = sum[i][CPU_STATE_USER] + sum[i][CPU_STATE_SYSTEM] + sum[i][CPU_STATE_NICE];
-        cores[i] = (pulse_core){.busy = busy, .total = busy + sum[i][CPU_STATE_IDLE], .level = map[i].level};
+        cores[i] = (nabz_core){.busy = busy, .total = busy + sum[i][CPU_STATE_IDLE], .level = map[i].level};
         memcpy(cores[i].kind, map[i].kind, sizeof cores[i].kind);
     }
     vm_deallocate(mach_task_self(), (vm_address_t)info, len * sizeof(integer_t));
@@ -702,7 +702,7 @@ static uint32_t sample_cores(pulse_core *cores, size_t cap) {
 
 static uint64_t minus(uint64_t a, uint64_t b) { return a > b ? a - b : 0; }
 
-static bool sample_memory(pulse_system *sys) {
+static bool sample_memory(nabz_system *sys) {
     size_t n = sizeof sys->mem_total;
     if (sysctlbyname("hw.memsize", &sys->mem_total, &n, NULL, 0) != 0) return false;
     vm_statistics64_data_t vm;
@@ -752,7 +752,7 @@ static void forget_gone(counters *c) {
     c->count = kept;
 }
 
-static void sample_ports(pulse_system *sys) {
+static void sample_ports(nabz_system *sys) {
     static counters ports;
     static char *buf;
     static size_t cap;
@@ -809,7 +809,7 @@ static uint64_t number_in(CFDictionaryRef d, CFStringRef key) {
     return v && CFGetTypeID(v) == CFNumberGetTypeID() && CFNumberGetValue(v, kCFNumberSInt64Type, &n) && n > 0 ? (uint64_t)n : 0;
 }
 
-static void sample_drives(pulse_system *sys) {
+static void sample_drives(nabz_system *sys) {
     static counters drives;
     io_iterator_t it = 0;
     if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOBlockStorageDriver"), &it) != KERN_SUCCESS) return;
@@ -836,7 +836,7 @@ static int64_t signed_property(io_registry_entry_t node, CFStringRef key) {
     return n;
 }
 
-static void sample_battery(pulse_system *sys) {
+static void sample_battery(nabz_system *sys) {
     sys->minutes = -1;
     CFTypeRef info = IOPSCopyPowerSourcesInfo();
     CFArrayRef list = info ? IOPSCopyPowerSourcesList(info) : NULL;
@@ -868,7 +868,7 @@ static void sample_battery(pulse_system *sys) {
 }
 
 // Finder counts space macOS would clear on demand as free. Asking for that is slow, so it is asked once a minute.
-static void sample_space(pulse_system *sys) {
+static void sample_space(nabz_system *sys) {
     static uint64_t asked_ns, free_bytes, total_bytes;
     if (!asked_ns || sys->at_ns - asked_ns > 60000000000ull) {
         asked_ns = sys->at_ns;
@@ -890,8 +890,8 @@ static void sample_space(pulse_system *sys) {
     sys->disk_total = total_bytes;
 }
 
-int32_t pulse_sample(pulse_system *sys, pulse_core *cores, size_t core_cap, pulse_proc *procs, size_t proc_cap, uint32_t slow) {
-    *sys = (pulse_system){.at_ns = now_ns()};
+int32_t nabz_sample(nabz_system *sys, nabz_core *cores, size_t core_cap, nabz_proc *procs, size_t proc_cap, uint32_t slow) {
+    *sys = (nabz_system){.at_ns = now_ns()};
     if (!sample_memory(sys)) return -1;
     struct xsw_usage swap;
     size_t n = sizeof swap;
@@ -922,7 +922,7 @@ static bool still_is(uint32_t pid, uint64_t start_us) {
     return sysctl(mib, 4, &k, &n, NULL, 0) == 0 && n == sizeof k && (uint32_t)k.kp_proc.p_pid == pid && start_of(&k) == start_us;
 }
 
-int32_t pulse_detail(uint32_t pid, uint64_t start_us, uint8_t *out, size_t cap) {
+int32_t nabz_detail(uint32_t pid, uint64_t start_us, uint8_t *out, size_t cap) {
     char path[PROC_PIDPATHINFO_MAXSIZE];
     if (cap == 0 || pid == 0 || pid > INT32_MAX || !still_is(pid, start_us)) return 0;
     if (proc_pidpath((int)pid, path, sizeof path) <= 0) return 0;

@@ -7,9 +7,9 @@
 #import <malloc/malloc.h>
 #import <objc/runtime.h>
 
-#include "pulse.h"
+#include "nabz.h"
 
-static NSWindow *shown;       // Pulse's one window
+static NSWindow *shown;       // Nabz's one window
 static CAMetalLayer *canvas;  // what it draws into
 static CGSize full;           // the canvas size to go back to
 static BOOL closed, opening;
@@ -36,21 +36,21 @@ static void open_again(void) {
         return;
     }
     if (opening) return;
-    // Pulse draws one full frame first, then calls pulse_show_window, so no empty window flashes up.
+    // Nabz draws one full frame first, then calls nabz_show_window, so no empty window flashes up.
     canvas.drawableSize = full;
     opening = YES;
 }
 
 static void fill_menu(void);
 
-@interface PulseMenu : NSObject <NSMenuDelegate>
+@interface NabzMenu : NSObject <NSMenuDelegate>
 @end
-@implementation PulseMenu
+@implementation NabzMenu
 - (void)open:(NSMenuItem *)sender { chosen = (uint32_t)sender.tag; open_again(); }
 // Built when somebody looks, so the icons cost nothing until then.
 - (void)menuNeedsUpdate:(NSMenu *)menu { (void)menu; fill_menu(); }
 @end
-static PulseMenu *target;
+static NabzMenu *target;
 
 // Memory pressure as macOS judges it, in the colours Activity Monitor uses. Grey until it is known.
 static NSImage *dot_of(uint32_t pressure) {
@@ -70,7 +70,7 @@ static void show_pressure(uint32_t pressure) {
     item.button.image = dot_of(pressure);
     // Said in words too, for anyone who cannot tell the colours apart.
     item.button.image.accessibilityDescription = words;
-    item.button.toolTip = [@"Pulse. " stringByAppendingString:words];
+    item.button.toolTip = [@"Nabz. " stringByAppendingString:words];
 }
 
 // The hidden layer holds on to the frame it last showed, so it is shown a single dot instead. Twice,
@@ -132,14 +132,14 @@ static BOOL should_reopen(id self, SEL cmd, NSApplication *app, BOOL visible) {
     return NO;
 }
 
-void pulse_keep_window(void) {
+void nabz_keep_window(void) {
     if (!NSThread.isMainThread || !NSApp || shown) return;
     for (NSWindow *window in NSApp.windows) {
         CAMetalLayer *layer = window.contentView ? find_canvas(window.contentView) : nil;
         if (!layer || !window.delegate) continue;
         shown = window;
         canvas = layer;
-        target = [PulseMenu new];
+        target = [NabzMenu new];
         // Stays for good: macOS keeps four windows each time an item is hidden or removed.
         item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
         item.button.imagePosition = NSImageOnly;
@@ -149,19 +149,19 @@ void pulse_keep_window(void) {
         // Quit still goes through ui's own path. Only closing is answered here.
         close_as_ui = (BOOL (*)(id, SEL, NSWindow *))class_replaceMethod(object_getClass(window.delegate), @selector(windowShouldClose:), (IMP)should_close, "B@:@");
         if (NSApp.delegate) class_replaceMethod(object_getClass(NSApp.delegate), @selector(applicationShouldHandleReopen:hasVisibleWindows:), (IMP)should_reopen, "B@:@B");
-        if (pulse_opened_at_login()) hide();
+        if (nabz_opened_at_login()) hide();
         return;
     }
 }
 
-uint32_t pulse_window_state(void) {
-    if (!NSThread.isMainThread || !NSApp) return PULSE_ACTIVE;
-    return (NSApp.isActive ? PULSE_ACTIVE : 0) | (closed ? PULSE_CLOSED : 0) | (opening ? PULSE_OPENING : 0);
+uint32_t nabz_window_state(void) {
+    if (!NSThread.isMainThread || !NSApp) return NABZ_ACTIVE;
+    return (NSApp.isActive ? NABZ_ACTIVE : 0) | (closed ? NABZ_CLOSED : 0) | (opening ? NABZ_OPENING : 0);
 }
 
-void pulse_quit_on_close(uint32_t on) { quits = on != 0; }
+void nabz_quit_on_close(uint32_t on) { quits = on != 0; }
 
-void pulse_show_window(void) {
+void nabz_show_window(void) {
     if (!closed) return;
     closed = opening = NO;
     [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
@@ -169,14 +169,14 @@ void pulse_show_window(void) {
     [NSApp activateIgnoringOtherApps:YES];
 }
 
-uint32_t pulse_chosen(void) { uint32_t pid = chosen; chosen = 0; return pid; }
+uint32_t nabz_chosen(void) { uint32_t pid = chosen; chosen = 0; return pid; }
 
-uint32_t pulse_untouched_s(void) {
+uint32_t nabz_untouched_s(void) {
     double s = CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateHIDSystemState, kCGAnyInputEventType);
     return s > 0 && s < 1e9 ? (uint32_t)s : 0;
 }
 
-void pulse_relax(void) { malloc_zone_pressure_relief(NULL, 0); }
+void nabz_relax(void) { malloc_zone_pressure_relief(NULL, 0); }
 
 enum { MENU_W = 270, FIGURE_X = 216, NAME_W = 146 };
 
@@ -197,12 +197,12 @@ static NSString *const PART[4] = { @"App", @"Wired", @"Compressed", @"Cached" };
 
 // One vital in the menu: its name, its figure and a level. Memory shows what it is made of instead of
 // one level. Looks only; nothing to click.
-@interface PulseVital : NSView
+@interface NabzVital : NSView
 @property(copy) NSString *name, *figure, *note;
 @property(copy) NSArray<NSString *> *parts; // the "parts" line, split; nil for CPU
 @property double level;
 @end
-@implementation PulseVital
+@implementation NabzVital
 - (BOOL)isFlipped { return YES; }
 - (NSDictionary *)strong { return @{ NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:13 weight:NSFontWeightSemibold], NSForegroundColorAttributeName: NSColor.labelColor }; }
 - (NSDictionary *)soft { return @{ NSFontAttributeName: [NSFont systemFontOfSize:11], NSForegroundColorAttributeName: NSColor.secondaryLabelColor }; }
@@ -314,12 +314,12 @@ static void fill_menu(void) {
     @autoreleasepool {
         NSArray<NSString *> *lines = [last_text componentsSeparatedByString:@"\n"];
         [item.menu removeAllItems];
-        PulseVital *last = nil;
+        NabzVital *last = nil;
         for (NSUInteger i = 1; i < lines.count; i++) {
             NSArray<NSString *> *parts = [lines[i] componentsSeparatedByString:@"\t"];
             if (parts.count == 4) { // name, figure, level in thousandths, note
                 if (i > 1) [item.menu addItem:NSMenuItem.separatorItem];
-                PulseVital *vital = [[PulseVital alloc] initWithFrame:NSMakeRect(0, 0, MENU_W, 36)];
+                NabzVital *vital = [[NabzVital alloc] initWithFrame:NSMakeRect(0, 0, MENU_W, 36)];
                 vital.autoresizingMask = NSViewWidthSizable;
                 vital.name = parts[0];
                 vital.figure = parts[1];
@@ -340,18 +340,18 @@ static void fill_menu(void) {
                 // macOS 27 hides menu pictures unless asked. These say which app it is.
                 if (@available(macOS 27.0, *)) row.preferredImageVisibility = NSMenuItemImageVisibilityVisible;
 #endif
-                row.toolTip = [NSString stringWithFormat:@"Show %@ in Pulse", parts[1]];
+                row.toolTip = [NSString stringWithFormat:@"Show %@ in Nabz", parts[1]];
             }
         }
         if (item.menu.numberOfItems) [item.menu addItem:NSMenuItem.separatorItem];
-        add(@"Open Pulse", @selector(open:), 0);
-        add(@"Settings…", @selector(open:), PULSE_SETTINGS);
+        add(@"Open Nabz", @selector(open:), 0);
+        add(@"Settings…", @selector(open:), NABZ_SETTINGS);
         [item.menu addItem:NSMenuItem.separatorItem];
-        add(@"Quit Pulse", @selector(terminate:), 0).target = NSApp;
+        add(@"Quit Nabz", @selector(terminate:), 0).target = NSApp;
     }
 }
 
-void pulse_menu(const uint8_t *text, size_t len, uint32_t pressure) {
+void nabz_menu(const uint8_t *text, size_t len, uint32_t pressure) {
     if (!item) return;
     @autoreleasepool {
         show_pressure(pressure);

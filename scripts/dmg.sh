@@ -1,5 +1,5 @@
 #!/bin/sh
-# Wrap the existing dist/Pulse.app in dist/Pulse-<version>.dmg, with a SHA-256 file.
+# Wrap the existing dist/Nabz.app in dist/Nabz-<version>.dmg, with a SHA-256 file.
 # Usage: scripts/dmg.sh   (run scripts/package.sh first)
 set -eu
 if [ "$#" -ne 0 ]; then
@@ -14,25 +14,25 @@ if [ -z "$version" ]; then
     exit 1
 fi
 
-if [ ! -d dist/Pulse.app ]; then
-    echo "No dist/Pulse.app. Run scripts/package.sh first." >&2
+if [ ! -d dist/Nabz.app ]; then
+    echo "No dist/Nabz.app. Run scripts/package.sh first." >&2
     exit 1
 fi
-codesign --verify --strict dist/Pulse.app
-built=$(plutil -extract CFBundleShortVersionString raw dist/Pulse.app/Contents/Info.plist)
+codesign --verify --strict dist/Nabz.app
+built=$(plutil -extract CFBundleShortVersionString raw dist/Nabz.app/Contents/Info.plist)
 if [ "$built" != "$version" ]; then
-    echo "dist/Pulse.app is version $built, package.blood says $version. Run scripts/package.sh first." >&2
+    echo "dist/Nabz.app is version $built, package.blood says $version. Run scripts/package.sh first." >&2
     exit 1
 fi
 
-stage=$(mktemp -d "$PWD/dist/.pulse.XXXXXXXX")
+stage=$(mktemp -d "$PWD/dist/.nabz.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
 trap 'exit 130' INT TERM HUP
-name="Pulse-$version.dmg"
+name="Nabz-$version.dmg"
 mkdir "$stage/root"
-ditto dist/Pulse.app "$stage/root/Pulse.app"
+ditto dist/Nabz.app "$stage/root/Nabz.app"
 ln -s /Applications "$stage/root/Applications"
-hdiutil create -quiet -volname Pulse -srcfolder "$stage/root" -fs HFS+ -format UDZO "$stage/$name"
+hdiutil create -quiet -volname Nabz -srcfolder "$stage/root" -fs HFS+ -format UDZO "$stage/$name"
 # A bare file name, so `shasum -a 256 -c` works wherever both files are downloaded.
 (cd "$stage" && shasum -a 256 "$name" > "$name.sha256")
 

@@ -1,5 +1,5 @@
 /// What people can choose, and the Vim keys. No drawing and no system calls here.
-namespace pulse
+namespace nabz
 
 /// The right side shows one of these in place of the vitals.
 @derive(Copy, Eq) pub enum Sheet { None, Settings, Keys }

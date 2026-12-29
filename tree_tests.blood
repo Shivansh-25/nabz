@@ -1,4 +1,4 @@
-namespace pulse
+namespace nabz
 
 priv fn proc(pid: u32, ppid: u32, resp: u32, name: str, cpu: f32 = 0.0, mem: u64 = 0, role: u32 = 0) -> Proc {
     Proc { pid, ppid, resp, name: name.clone(), cpu, mem, role }
@@ -311,7 +311,7 @@ test "each lens keeps its own sort" {
 }
 
 test "a trickle is not nothing" {
-    assert pulse.rate_text(0.0) == "0 KB" && pulse.rate_text(120.0) == "<1 KB" && pulse.rate_text(1400.0) == "1 KB"
+    assert nabz.rate_text(0.0) == "0 KB" && nabz.rate_text(120.0) == "<1 KB" && nabz.rate_text(1400.0) == "1 KB"
 }
 
 test "unused: slower and slower, never faster than chosen" {

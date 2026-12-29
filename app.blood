@@ -1,5 +1,5 @@
 /// What the window shows and how it reacts. No drawing and no system calls here.
-namespace pulse
+namespace nabz
 
 pub const PANEL_W: f32 = 340.0
 pub const PAD: f32 = 16.0
@@ -120,7 +120,7 @@ pub struct App {
     /// Index into PACES.
     pub pace: u64 = 1
     pub paused: bool = false
-    /// Seconds between readings while nobody uses Pulse. 0 while somebody does.
+    /// Seconds between readings while nobody uses Nabz. 0 while somebody does.
     pub resting: u64 = 0
     pub liquid: bool = false
     pub settings: Settings = Settings {}
@@ -298,7 +298,7 @@ pub fn App.asking(a: App) -> bool { a.ending.stage == .Ask || a.ending.stage == 
 
 pub fn App.say(mut a: App, move words: str) { a.note = move words; a.note_age = 0.0 }
 
-/// The order was carried out with `result`, one of PULSE_END_*.
+/// The order was carried out with `result`, one of NABZ_END_*.
 pub fn App.sent(mut a: App, result: u32) {
     a.order = .None
     a.ending.waited = 0.0
@@ -389,7 +389,7 @@ pub fn App.settle(mut a: App) {
     a.shown_press = a.press
 }
 
-/// The menu bar and its menu, laid out as native/pulse.h says: the figures, then CPU and memory, each
+/// The menu bar and its menu, laid out as native/nabz.h says: the figures, then CPU and memory, each
 /// with the three apps that use most of it. Memory also says what it is made of.
 pub fn App.menu_text(a: App, paused: bool) -> str {
     if !a.ready { return "–" }

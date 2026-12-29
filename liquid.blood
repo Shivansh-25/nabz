@@ -2,7 +2,7 @@
 ///
 /// Metal shaders: one quad per vessel, bar, drop, halo or history segment, with the state of the
 /// liquid in the quad's colours. Without them every mark has a flat stand-in.
-namespace pulse
+namespace nabz
 
 pub const VESSEL: u32 = 1
 pub const HALO: u32 = 2
@@ -64,12 +64,12 @@ static float swell(float x, float w, float3 wave, float stir, float seed, float 
     return s;
 }
 
-#define PULSE_IN QuadVOut in [[stage_in]], device const QuadInst *quads [[buffer(0)]], constant FrameUniforms &u [[buffer(1)]],     device const ClipRect *clips [[buffer(2)]], constant float2 &target_px [[buffer(4)]]
-#define PULSE_CLIP     device const QuadInst &q = quads[in.iid];     float2 pt = frag_pt(in.pos, u.viewport_pt, target_px, u.scale);     float aa = 0.5f / max(u.scale, 1.0f);     float cover = 1.0f;     if ((q.flags & 32u) != 0u) { uint slot = q.flags >> 16u; if (slot >= 16384u) discard_fragment(); cover = clip_coverage(clips[slot], pt, aa); }     else if (clip_reject(q.clip, pt)) discard_fragment();
+#define NABZ_IN QuadVOut in [[stage_in]], device const QuadInst *quads [[buffer(0)]], constant FrameUniforms &u [[buffer(1)]],     device const ClipRect *clips [[buffer(2)]], constant float2 &target_px [[buffer(4)]]
+#define NABZ_CLIP     device const QuadInst &q = quads[in.iid];     float2 pt = frag_pt(in.pos, u.viewport_pt, target_px, u.scale);     float aa = 0.5f / max(u.scale, 1.0f);     float cover = 1.0f;     if ((q.flags & 32u) != 0u) { uint slot = q.flags >> 16u; if (slot >= 16384u) discard_fragment(); cover = clip_coverage(clips[slot], pt, aa); }     else if (clip_reject(q.clip, pt)) discard_fragment();
 
 // A core is a glass vessel filled from below; a bar (bit 1024) is filled from the left.
-fragment QuadFOut vessel_fs(PULSE_IN) {
-    PULSE_CLIP
+fragment QuadFOut vessel_fs(NABZ_IN) {
+    NABZ_CLIP
     float alpha = float(q.fill.w);
     float level = float(q.fill.x) / max(alpha, 1e-4f);
     float3 wave = float3(float(q.fill.y) / max(alpha, 1e-4f), float(q.fill.z) / max(alpha, 1e-4f), float(q.second_ink.x));
@@ -198,8 +198,8 @@ fragment QuadFOut vessel_fs(PULSE_IN) {
 }
 
 // Light that a full vessel throws on what is around it. Only adds, so it may cross other marks.
-fragment QuadFOut halo_fs(PULSE_IN) {
-    PULSE_CLIP
+fragment QuadFOut halo_fs(NABZ_IN) {
+    NABZ_CLIP
     float2 half_size = q.rect.zw * 0.5f - 34.0f;
     float d = sdf_rrect(pt - q.rect.xy - q.rect.zw * 0.5f, half_size, 9.0f, false);
     if (d <= 0.0f || d >= 34.0f) discard_fragment();
@@ -210,8 +210,8 @@ fragment QuadFOut halo_fs(PULSE_IN) {
 }
 
 // The drop: filled to fill.x. A negative fill.x is the wordmark's solid drop.
-fragment QuadFOut drop_fs(PULSE_IN) {
-    PULSE_CLIP
+fragment QuadFOut drop_fs(NABZ_IN) {
+    NABZ_CLIP
     float2 size = q.rect.zw, p = pt - q.rect.xy, uv = p / size;
     float level = float(q.fill.x) - 1.0f;
     float t = float(q.border.x) - 1.0f;
@@ -273,8 +273,8 @@ fragment QuadFOut drop_fs(PULSE_IN) {
 
 // One step of a history curve: from v1 at the left to v2 at the right, with the neighbours v0 and
 // v3 for a smooth curve through the readings. Below it, liquid; along it, a bright skin.
-fragment QuadFOut trace_fs(PULSE_IN) {
-    PULSE_CLIP
+fragment QuadFOut trace_fs(NABZ_IN) {
+    NABZ_CLIP
     float2 size = q.rect.zw, p = pt - q.rect.xy;
     // Each column belongs to one segment only, or the joins show as dots.
     if (p.x < 0.0f || p.x >= size.x) discard_fragment();
