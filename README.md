@@ -4,6 +4,35 @@ An activity monitor for macOS: every core, memory pressure, disk, network, batte
 process tree that puts helpers under the app that owns them. It can also end a process.
 Written in Blood.
 
+![Pulse showing 15 cores, the vitals and the process tree, with made-up data](docs/pulse.png)
+
+## Install
+
+Apple silicon only. Built for macOS 15 or later, but only tested on macOS 27.
+
+1. Download `Pulse-<version>.dmg` from [Releases](https://github.com/Shivansh-25/pulse/releases).
+2. Open it and drag Pulse to Applications.
+
+Pulse is not notarised by Apple, so macOS blocks it the first time:
+
+1. Open Pulse from Applications. When macOS says it cannot open it, click **Done**.
+2. Open **System Settings > Privacy & Security** and scroll down to **Security**.
+3. Next to the message about Pulse, click **Open Anyway**. The button stays for about an hour.
+4. Confirm in the window that appears, with your password or Touch ID if asked.
+
+After that it opens normally.
+
+Or skip those steps with one command in Terminal, after dragging Pulse to Applications:
+
+    xattr -dr com.apple.quarantine /Applications/Pulse.app
+
+It removes the "downloaded from the internet" mark from Pulse only, so macOS no longer checks it at first launch.
+Use it only on a copy from the Releases page, and check the download first.
+
+To check the download, get the `.sha256` file too and run this in the folder that has both:
+
+    shasum -a 256 -c Pulse-<version>.dmg.sha256
+
 ## Run
 
     open dist/Pulse.app
@@ -16,7 +45,8 @@ In a terminal:
 
 Needs Blood 0.0.26 and Apple's command line tools.
 
-    scripts/package.sh     # dist/Pulse.app, signed for this Mac only
+    scripts/package.sh     # dist/Pulse.app, ad-hoc signed
+    scripts/dmg.sh         # dist/Pulse-<version>.dmg and its checksum, from that app
     blood check . && blood test .
 
 `native/sampler_test.c` and `native/end_test.m` test the native parts. Each says how to build it.
@@ -81,7 +111,8 @@ Pulse refuses to end itself, other users' processes, and those your login sessio
 ## Menu bar and resting
 
 The menu bar shows CPU and memory in use for as long as Pulse runs, and a dot for memory pressure:
-green is normal, yellow high, red critical. Its menu has both with a level,
+green is normal, yellow high, red critical. Its menu has both with a level, shows what memory is made of
+and how much is swapped to disk,
 and the three apps using most of each; click one to see it in the window. Closing the window (red button, Cmd+W) leaves Pulse there,
 unless you chose Quits. Cmd+Q always quits.
 
@@ -108,4 +139,8 @@ The order holds still while the pointer is over the list.
   resident size, which can be far below Activity Monitor's figure.
 - Only run on one Apple silicon Mac, macOS 27. Built for macOS 15 or later.
   The app is arm64 only. Intel Macs are untested.
-- Not notarised, so another Mac will warn before opening it.
+- Not notarised, so another Mac blocks it at first launch. See Install.
+
+## Licence
+
+MIT, in [LICENSE](LICENSE). `liquid.blood` is derived from Leech; see [THIRD_PARTY.md](THIRD_PARTY.md).
