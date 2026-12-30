@@ -1,10 +1,10 @@
 Package {
     name: "nabz"
-    version: "0.1.0"
+    version: "0.2.0"
     entry: "nabz.main"
     ffi: Ffi {
-        symbols: ["blood_mac_register_material", "nabz_sample", "nabz_detail", "nabz_window_visible", "nabz_set_dock_icon", "nabz_lean_window", "nabz_can_end", "nabz_end", "nabz_alive", "nabz_is_helper", "nabz_keep_window", "nabz_window_state", "nabz_show_window", "nabz_chosen", "nabz_untouched_s", "nabz_relax", "nabz_menu", "nabz_pref", "nabz_set_pref", "nabz_login", "nabz_watch_launch", "nabz_set_login", "nabz_quit_on_close"]
-        macos: Link { c_sources: ["native/sampler.c", "native/dock.m", "native/end.m", "native/menu.m", "native/prefs.m"], c_flags: ["-std=c23", "-fobjc-arc", "-Wall", "-Wextra"], frameworks: ["AppKit", "IOKit", "CoreFoundation", "CoreGraphics", "QuartzCore", "Metal", "ServiceManagement"] }
+        symbols: ["blood_mac_register_material", "nabz_sample", "nabz_detail", "nabz_window_visible", "nabz_set_dock_icon", "nabz_lean_window", "nabz_can_end", "nabz_end", "nabz_alive", "nabz_is_helper", "nabz_keep_window", "nabz_window_state", "nabz_show_window", "nabz_chosen", "nabz_untouched_s", "nabz_relax", "nabz_menu", "nabz_pref", "nabz_set_pref", "nabz_login", "nabz_watch_launch", "nabz_set_login", "nabz_quit_on_close", "nabz_awake_reason", "nabz_watch_life", "nabz_last_night", "nabz_desk", "nabz_copy", "nabz_reveal", "nabz_open_port", "nabz_news_on", "nabz_news", "nabz_news_open", "nabz_news_dismiss"]
+        macos: Link { c_sources: ["native/sampler.c", "native/dock.m", "native/end.m", "native/menu.m", "native/prefs.m", "native/life.m"], c_flags: ["-std=c23", "-fobjc-arc", "-Wall", "-Wextra"], frameworks: ["AppKit", "IOKit", "CoreFoundation", "CoreGraphics", "QuartzCore", "Metal", "ServiceManagement"] }
     }
     toolchain: "0.0.26"
     deps: [

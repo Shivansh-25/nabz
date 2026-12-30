@@ -1,0 +1,63 @@
+/// The liquid's fine tremble: a short burst after a reading when many processes keep waking the Mac.
+/// The surface at `x` points and `t` = `App.shake.age` seconds moves by
+/// A(0.65 sin(2 pi x/18 - 2 pi f t) + 0.35 sin(2 pi x/11 + 2 pi 1.3 f t)), where A is `App.tremble(core)`
+/// and f is `App.shake.freq`.
+namespace nabz
+
+priv const RISE: f32 = 0.15
+priv const HOLD: f32 = 0.65
+priv const FALL: f32 = 0.6
+/// Below this many points nobody would see it, and an idle Mac must not draw for it.
+priv const SEEN: f32 = 0.25
+
+@derive(Copy) pub struct Shake {
+    /// Points at full load, 0 while nothing trembles.
+    pub amp: f32 = 0.0
+    /// Waves a second.
+    pub freq: f32 = 0.0
+    /// Seconds since the burst began.
+    pub age: f32 = 0.0
+}
+
+priv fn between(x: f32, from: f32, to: f32, low: f32, high: f32) -> f32 { low + (high - low) * std.num.clamp((x - from) / (to - from), 0.0, 1.0) }
+
+/// Amplitude and frequency for so many wake-ups a second.
+pub fn shake_of(wakes: f32) -> Shake {
+    // An ordinary desktop wakes a few thousand times a second, and stays flat.
+    if wakes < 3000.0 { return Shake {} }
+    if wakes < 8000.0 { return Shake { amp: between(wakes, 3000.0, 8000.0, 0.4, 1.0), freq: between(wakes, 3000.0, 8000.0, 2.2, 3.0) } }
+    Shake { amp: between(wakes, 8000.0, 20000.0, 1.0, 1.8), freq: between(wakes, 8000.0, 20000.0, 3.0, 4.5) }
+}
+
+priv fn swell(age: f32) -> f32 {
+    if age < RISE { return std.num.max(age / RISE, 0.0) }
+    if age < RISE + HOLD { return 1.0 }
+    std.num.max(1.0 - (age - RISE - HOLD) / FALL, 0.0)
+}
+
+/// How much of the amplitude a core this busy shows.
+priv fn weight(load: f32) -> f32 { std.num.clamp(load / 0.15, 0.0, 1.0) }
+
+/// Points the surface of core `i` trembles by right now.
+pub fn App.tremble(a: App, i: u64) -> f32 {
+    if a.shake.amp == 0.0 || i >= a.vessels.len() { return 0.0 }
+    a.shake.amp * swell(a.shake.age) * weight(a.vessels[i].goal)
+}
+
+priv fn App.may_tremble(a: App) -> bool { a.liquid && !a.settings.still && !a.paused && !a.covered && a.resting == 0 && !a.rewound }
+
+/// Starts a burst for the reading just taken, if it is worth seeing.
+pub fn App.start_tremble(mut a: App) {
+    a.shake = Shake {}
+    if !a.may_tremble() { return }
+    let s = shake_of(a.snap.wakes)
+    for x in a.snap.loads { if s.amp * weight(x) >= SEEN { a.shake = s; return } }
+}
+
+/// Moves the burst on. True while a frame is still to be drawn for it, the last, flat one included.
+pub fn App.shake_on(mut a: App, dt: f32) -> bool {
+    if a.shake.amp == 0.0 { return false }
+    a.shake.age += dt
+    if a.shake.age >= RISE + HOLD + FALL || !a.may_tremble() { a.shake = Shake {} }
+    true
+}

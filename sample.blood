@@ -7,11 +7,18 @@ pub const ZOMBIE: u32 = 4
 pub const COARSE: u32 = 8
 pub const DISK: u32 = 16
 pub const NET: u32 = 32
+pub const AWAKE: u32 = 64
 
 /// Bits of `Native.window_state`.
 pub const ACTIVE: u32 = 1
 pub const CLOSED: u32 = 2
 pub const OPENING: u32 = 4
+
+/// From `Native.chosen`: something in the menu that is not a process. Also the tags of its status lines.
+pub const TAG_SETTINGS: u32 = 0xffffffff
+pub const TAG_NIGHT: u32 = 0xfffffffe
+pub const TAG_DESK: u32 = 0xfffffffd
+pub const TAG_NEWS: u32 = 0xfffffffc
 
 pub const MAX_CORES: u64 = 64
 pub const MAX_PROCS: u64 = 8192
@@ -23,6 +30,8 @@ pub struct RawProc {
     threads: u32, flags: u32, role: u32, name_len: u32
     name: [u8; 64]
     disk_read: u64, disk_write: u64, energy_nj: u64, net_in: u64, net_out: u64
+    wakeups: u64
+    label_len: u32, port_count: u32, ports: [u16; 8], ports_any: u32, pad: u32, label: [u8; 64]
 }
 
 @derive(Copy) @repr(C)
@@ -45,6 +54,17 @@ pub struct System {
 @derive(Copy) @repr(C)
 pub struct RawCore { busy: u64 = 0, total: u64 = 0, level: u32 = 0, kind: [u8; 12] = [0u8; 12] }
 
+/// What ran while the Mac slept, by CPU time.
+@derive(Copy) @repr(C)
+pub struct RawRan { pid: u32 = 0, pad: u32 = 0, start_us: u64 = 0, cpu_ns: u64 = 0 }
+
+/// The last long sleep. `woke_us` 0 means there is nothing to tell.
+@derive(Copy) @repr(C)
+pub struct Night { slept_s: u64 = 0, woke_us: u64 = 0, before: u32 = 0, after: u32 = 0, on_power: u32 = 0, count: u32 = 0, ran: [RawRan; 5] = [RawRan {}; 5] }
+
+@derive(Copy) @repr(C)
+pub struct DeskApp { pid: u32 = 0, unused_s: u32 = 0, start_us: u64 = 0 }
+
 pub shareable extern service Native {
     fn sample(mut sys: System, mut cores: [RawCore], mut procs: [RawProc], slow: u32) -> i32 = "nabz_sample"
     fn detail(pid: u32, start_us: u64, mut out: [u8]) -> i32 = "nabz_detail"
@@ -65,7 +85,18 @@ pub shareable extern service Native {
     fn set_login(on: u32) -> u32 = "nabz_set_login"
     fn watch_launch() = "nabz_watch_launch"
     fn quit_on_close(on: u32) = "nabz_quit_on_close"
-    fn menu(text: [u8], pressure: u32) = "nabz_menu"
+    fn menu(text: [u8], pressure: u32, level: f32) = "nabz_menu"
+    fn awake_reason(pid: u32, mut out: [u8]) -> i32 = "nabz_awake_reason"
+    fn watch_life() = "nabz_watch_life"
+    fn last_night(mut out: Night) = "nabz_last_night"
+    fn desk(mut out: [DeskApp]) -> u32 = "nabz_desk"
+    fn copy(text: [u8]) = "nabz_copy"
+    fn reveal(pid: u32, start_us: u64) -> u32 = "nabz_reveal"
+    fn open_port(port: u32) = "nabz_open_port"
+    fn news_on(on: u32) = "nabz_news_on"
+    fn news(mut out: [u8]) -> i32 = "nabz_news"
+    fn news_open() = "nabz_news_open"
+    fn news_dismiss() = "nabz_news_dismiss"
     fn can_end(pid: u32, start_us: u64) -> u32 = "nabz_can_end"
     /// The one call that acts on another process. native/end.m lists what it refuses.
     fn end(pid: u32, start_us: u64, force: u32) -> u32 = "nabz_end"
@@ -100,6 +131,15 @@ pub struct Proc {
     /// Why it cannot be ended, as NABZ_CANNOT_*. 0 when it can. Checked again before any signal.
     pub can_end: u32 = 0
     pub name: str = ""
+    /// What a runtime runs: "my-shop" for a node process. Empty when unknown.
+    pub label: str = ""
+    /// TCP ports it listens on, lowest first, at most eight of `port_count`. Bit i of `ports_any`: open to all interfaces.
+    pub ports: Vec<u32> = []
+    pub port_count: u32 = 0
+    pub ports_any: u32 = 0
+    /// CPU time and wake-ups since it started, and wake-ups per second. A rate below 0 is unknown.
+    pub cpu_ns: u64 = 0
+    pub wakes: f32 = -1.0
 }
 
 pub struct Snapshot {
@@ -110,6 +150,12 @@ pub struct Snapshot {
     pub procs: Vec<Proc> = []
     /// The whole machine, in the order of `Proc.flow`. Power is what the battery gives or takes.
     pub flow: [f32; 5] = [0.0f32; 5]
+    /// When it was read: seconds since 1970, and the local zone's offset from UTC.
+    pub at_s: u64 = 0
+    pub zone_s: i32 = 0
+    /// Wake-ups per second of all processes that say, and who has the most. Below 0: none says.
+    pub wakes: f32 = -1.0
+    pub waker: u32 = 0
 }
 
 pub fn role_name(role: u32) -> str {

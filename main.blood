@@ -10,8 +10,10 @@ pub enum News { Reading(Snapshot), About(Detail) }
 priv const COVERED: u64 = 10
 /// Nabz in front of an untouched Mac counts as unused after this many seconds.
 priv const LEFT_ALONE: u64 = 300
-/// Settings was chosen in the menu, not a process.
-priv const SETTINGS: u32 = 0xffffffff
+/// The list of Dock apps is read this often, and every reading while Clear the desk is open.
+priv const DESK_NS: u64 = 60_000_000_000
+/// How often the apps asked to close are looked at.
+priv const QUIT_LOOK_NS: u64 = 500_000_000
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, ui.WindowHost, Native, Skin, std.tasks.Tasks = std.tasks.PoolTasks } {
@@ -41,7 +43,7 @@ pub fn main() -> u8 {
 }
 
 /// CPU time of one process at its last reading.
-@derive(Copy) priv struct Past { start_us: u64, cpu_ns: u64, at_ns: u64, rate: f32, read: u64, write: u64, energy: u64, got: u64, sent: u64, net_at: u64, flow: [f32; 5], can_end: u32 }
+@derive(Copy) priv struct Past { start_us: u64, cpu_ns: u64, at_ns: u64, rate: f32, read: u64, write: u64, energy: u64, got: u64, sent: u64, net_at: u64, flow: [f32; 5], can_end: u32, wakeups: u64, wakes: f32, disk: bool }
 
 /// Turns cumulative counters into rates.
 pub struct Meter {
@@ -53,7 +55,7 @@ pub struct Meter {
 }
 
 pub fn Meter.new() -> Meter {
-    let blank = RawProc { pid: 0, ppid: 0, resp: 0, uid: 0, start_us: 0, cpu_ns: 0, cpu_at_ns: 0, mem: 0, threads: 0, flags: 0, role: 0, name_len: 0, name: [0u8; 64], disk_read: 0, disk_write: 0, energy_nj: 0, net_in: 0, net_out: 0 }
+    let blank = RawProc { pid: 0, ppid: 0, resp: 0, uid: 0, start_us: 0, cpu_ns: 0, cpu_at_ns: 0, mem: 0, threads: 0, flags: 0, role: 0, name_len: 0, name: [0u8; 64], disk_read: 0, disk_write: 0, energy_nj: 0, net_in: 0, net_out: 0, wakeups: 0, label_len: 0, port_count: 0, ports: [0u16; 8], ports_any: 0, pad: 0, label: [0u8; 64] }
     Meter { raw: Vec.filled(MAX_PROCS, blank), cores: Vec.filled(MAX_CORES, RawCore {}) }
 }
 
@@ -97,6 +99,16 @@ priv fn flows_of(r: RawProc, was: Option<Past>, net_at: u64) -> [f32; 5] {
     out
 }
 
+/// Wake-ups per second, below 0 while unknown.
+priv fn wakes_of(r: RawProc, was: Option<Past>) -> f32 {
+    let .Some(p) = was else { return -1.0 }
+    if (r.flags & DISK) == 0 || !p.disk || p.start_us != r.start_us { return -1.0 }
+    if r.cpu_at_ns <= p.at_ns || p.at_ns == 0 { return p.wakes }
+    per_second(r.wakeups, p.wakeups, r.cpu_at_ns - p.at_ns)
+}
+
+priv fn text_of(b: [u8], len: u32) -> str { std.text.from_utf8_lossy(b[0..std.num.min(len.to_u64(), b.len)]) }
+
 pub fn Meter.read(mut m: Meter, slow: u32) -> Option<Snapshot> needs { Native } {
     let s = Snapshot {}
     let sys = System {}
@@ -131,16 +143,20 @@ pub fn Meter.read(mut m: Meter, slow: u32) -> Option<Snapshot> needs { Native } 
         let r = m.raw[i]
         let was = m.past.lookup(r.pid)
         let cpu = rate_of(r, was)
+        let wakes = wakes_of(r, was)
         let flow = flows_of(r, was, sys.net_at_ns)
         // Asked once per process. Other users' are refused without asking.
         let can_end: u32 = if r.flags & ZOMBIE != 0 { 4 } else if r.flags & COARSE != 0 || r.flags & MEASURED == 0 { 2 } else if was is .Some(w) && w.start_us == r.start_us { w.can_end } else { Native.can_end(r.pid, r.start_us) }
         if (r.flags & (MEASURED | NET)) != 0 {
-            next.insert(r.pid, Past { start_us: r.start_us, cpu_ns: r.cpu_ns, at_ns: r.cpu_at_ns, rate: cpu, read: r.disk_read, write: r.disk_write, energy: r.energy_nj, got: r.net_in, sent: r.net_out, net_at: sys.net_at_ns, flow, can_end })
+            next.insert(r.pid, Past { start_us: r.start_us, cpu_ns: r.cpu_ns, at_ns: r.cpu_at_ns, rate: cpu, read: r.disk_read, write: r.disk_write, energy: r.energy_nj, got: r.net_in, sent: r.net_out, net_at: sys.net_at_ns, flow, can_end, wakeups: r.wakeups, wakes, disk: (r.flags & DISK) != 0 })
         }
+        let ports: Vec<u32> = []
+        for k in 0..std.num.min(r.port_count.to_u64(), 8u64) { ports.push(r.ports[k].to_u32()) }
         s.procs.push(Proc {
             pid: r.pid, ppid: r.ppid, resp: r.resp, uid: r.uid, start_us: r.start_us, cpu, mem: r.mem, flow
             threads: r.threads, flags: r.flags, role: r.role, can_end
-            name: std.text.from_utf8_lossy(r.name[0..std.num.min(r.name_len.to_u64(), 64u64)])
+            name: text_of(r.name, r.name_len), label: text_of(r.label, r.label_len), ports
+            port_count: r.port_count, ports_any: r.ports_any, cpu_ns: r.cpu_ns, wakes
         })
     }
     m.past = move next
@@ -149,17 +165,27 @@ pub fn Meter.read(mut m: Meter, slow: u32) -> Option<Snapshot> needs { Native } 
 
 priv fn read_detail(pid: u32, start_us: u64) -> Detail needs { Native } {
     let raw: Vec<u8> = Vec.filled(4096, 0u8)
+    let why: Vec<u8> = Vec.filled(512, 0u8)
+    let said = Native.awake_reason(pid, mut why)
+    let awake = if said > 0 { let w: [u8] = why.view_of(); std.text.from_utf8_lossy(w[0..std.num.min(said.to_u64(), w.len)]) } else { "" }
     let n = Native.detail(pid, start_us, mut raw)
-    if n <= 0 { return Detail { pid } }
+    if n <= 0 { return Detail { pid, start_us, awake } }
     let end = std.num.min(n.to_u64(), raw.len())
     let cut: u64 = 0
     while cut < end && raw[cut] != 0 { cut += 1 }
     let b: [u8] = raw.view_of()
-    Detail { pid, path: std.text.from_utf8_lossy(b[0..cut]), args: if cut + 1 < end { std.text.from_utf8_lossy(b[cut + 1..end]) } else { "" } }
+    Detail { pid, start_us, awake, path: std.text.from_utf8_lossy(b[0..cut]), args: if cut + 1 < end { std.text.from_utf8_lossy(b[cut + 1..end]) } else { "" } }
+}
+
+/// When the reading was made, and the local zone then.
+priv fn stamp(mut s: Snapshot) needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    s.at_s = if now.ns > 0 { (now.ns / 1_000_000_000).to_u64() } else { 0 }
+    s.zone_s = try { std.sys.Clock.zone_offset(now)?.to_i32() } catch { std.sys.IoError { .. } => 0 }
 }
 
 /// Reads the machine away from the window's thread. A pace of 0 means paused.
-priv fn sampler(asks: std.sync.Channel<Ask>, news: std.sync.Channel<News>) needs { Native } {
+priv fn sampler(asks: std.sync.Channel<Ask>, news: std.sync.Channel<News>) needs { Native, std.sys.Clock } {
     let m = Meter.new()
     let _ = m.read(1)
     // A short first interval, so the window has real numbers almost at once.
@@ -189,7 +215,10 @@ priv fn sampler(asks: std.sync.Channel<Ask>, news: std.sync.Channel<News>) needs
             }
             if set == 0 { continue() }
         }
-        if m.read(slow) is .Some(s) { let _ = news.try_send(.Reading(move s)) }
+        if m.read(slow) is .Some(s) {
+            stamp(mut s)
+            let _ = news.try_send(.Reading(move s))
+        }
         due = std.perf.now_ns() + set
         continue()
     }
@@ -223,9 +252,72 @@ priv fn carry_out(mut app: App, o: Order) needs { Native } {
 
 priv fn count_helpers(mut app: App) needs { Native } {
     app.ending.counted = true
-    for p in app.snap.procs {
-        if Native.is_helper(app.ending.pid, app.ending.start_us, p.pid, p.start_us) != 0 { app.ending.helpers.push((p.pid, p.start_us)) }
+    let found: Vec<(u32, u64)> = []
+    let now = app.live()
+    for i in 0..now.procs.len() {
+        if Native.is_helper(app.ending.pid, app.ending.start_us, now.procs[i].pid, now.procs[i].start_us) != 0 { found.push((now.procs[i].pid, now.procs[i].start_us)) }
     }
+    app.ending.helpers = move found
+}
+
+/// Carries out what the model asked for. A detail to copy from comes back through `News.About`.
+priv fn carry_todo(mut app: App, asks: std.sync.Channel<Ask>) needs { Native } {
+    let todo = std.mem.replace(mut app.todo, [])
+    for d in move todo {
+        match move d {
+            .Copy(text) => { let b = std.bytes.of_str(text); Native.copy(b.view_of()) }
+            .CopyDetail { pid, start_us } => { let _ = asks.try_send(.About { pid, start_us }) }
+            .ShowFile { pid, start_us } => { if Native.reveal(pid, start_us) == 0 { app.say("Nothing to show in Finder") } }
+            .OpenPort(port) => Native.open_port(port)
+            // Force 0: the same request as Cmd+Q.
+            .QuitApp { pid, start_us } => { let _ = Native.end(pid, start_us, 0) }
+            .OpenNews => Native.news_open()
+            .DismissNews => Native.news_dismiss()
+        }
+    }
+}
+
+/// The Dock apps as they are now. `apps` is room kept between calls.
+priv fn read_desk(mut app: App, mut apps: [DeskApp]) needs { Native } {
+    let n = std.num.min(Native.desk(mut apps).to_u64(), apps.len)
+    app.desk_arrived(apps[0..n])
+}
+
+/// What goes on around the processes, read once a reading, the Dock apps only once `desk_due`.
+priv fn look_around(mut app: App, mut apps: [DeskApp], desk_due: bool) needs { Native } {
+    let night = Night {}
+    Native.last_night(mut night)
+    if night.woke_us != app.night.woke_us { app.night_arrived(night) }
+    if desk_due { read_desk(mut app, mut apps) }
+    let text = [0u8; 16]
+    let n = Native.news(mut text)
+    let version = if n > 0 && app.settings.news { std.text.from_utf8_lossy(text[0..std.num.min(n.to_u64(), 16u64)]) } else { "" }
+    if version != app.news { app.news = version; app.menu_stale = true }
+}
+
+/// Draws the menu bar item. Only the app's own bundle can say which programs come from outside it.
+priv fn tell_menu(app: App, paused: bool, mut plan: Menu) needs { Native } {
+    plan = app.menu_plan()
+    for i in 0..plan.cpu.len() {
+        if plan.cpu[i].kid != 0 { plan.cpu[i].outside = Native.is_helper(plan.cpu[i].pid, plan.cpu[i].start_us, plan.cpu[i].kid, plan.cpu[i].kid_us) == 0 }
+    }
+    for i in 0..plan.mem.len() {
+        if plan.mem[i].kid != 0 { plan.mem[i].outside = Native.is_helper(plan.mem[i].pid, plan.mem[i].start_us, plan.mem[i].kid, plan.mem[i].kid_us) == 0 }
+    }
+    let words = std.bytes.of_str(app.menu_words(paused, plan))
+    // The vial is about now, whatever moment the window shows.
+    Native.menu(words.view_of(), app.live().system.pressure, app.live_press)
+}
+
+/// Something in the menu was clicked.
+priv fn from_menu(mut app: App, pid: u32, plan: Menu) needs { Native } {
+    if pid == TAG_NEWS { Native.news_open(); return }
+    if pid == TAG_SETTINGS { app.sheet = .Settings; return }
+    if pid == TAG_DESK { if app.sheet != .Desk { app.act(.Sheet(.Desk)) }; return }
+    app.act(.Live)
+    app.sheet = .None
+    // The overnight card sits above the graph, so nothing may cover it.
+    if pid == TAG_NIGHT { app.act(.Unpick) } else { app.act(.Reveal(plan.target(pid))) }
 }
 
 priv fn window(asks: std.sync.Channel<Ask>, news: std.sync.Channel<News>) -> u8 needs { ui.WindowHost, Skin, Native } {
@@ -240,12 +332,14 @@ priv fn window(asks: std.sync.Channel<Ask>, news: std.sync.Channel<News>) -> u8 
     load_font(mut sh)
     let app = App { w, h }
     app.liquid = dress(sh)
-    let kept = [UNSET; 13]
+    let kept = [UNSET; 14]
     for i in 0..PREFS.len { let key = std.bytes.of_str(PREFS[i]); kept[i] = Native.pref(key.view_of(), UNSET) }
     app.restore(kept)
     kept = app.prefs()
     app.login = Native.login()
     Native.quit_on_close(if app.settings.quit_on_close { 1 } else { 0 })
+    Native.watch_life()
+    Native.news_on(if app.settings.news { 1 } else { 0 })
     let scene = ui.Scene.open<Msg>(2048, w, h)
     let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
     let last = std.perf.now_ns()
@@ -258,6 +352,11 @@ priv fn window(asks: std.sync.Channel<Ask>, news: std.sync.Channel<News>) -> u8 
     let told_menu = false
     let drawn = last
     let paused = false
+    let apps: Vec<DeskApp> = Vec.filled(128, DeskApp {})
+    let desk_at: u64 = 0
+    let quit_look: u64 = 0
+    let plan = Menu {}
+    let desk_open = false
     loop {
         let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0, 32)
         // Input ends the wait early. The rest only bounds how late a new reading shows.
@@ -270,6 +369,7 @@ priv fn window(asks: std.sync.Channel<Ask>, news: std.sync.Channel<News>) -> u8 
             let key = std.bytes.of_str(PREFS[i])
             Native.set_pref(key.view_of(), chosen[i])
             Native.quit_on_close(if app.settings.quit_on_close { 1 } else { 0 })
+            Native.news_on(if app.settings.news { 1 } else { 0 })
             told_menu = false
         }
         if app.set_login is .Some(on) { app.login = Native.set_login(if on { 1 } else { 0 }); app.set_login = .None; scene.invalidate() }
@@ -292,10 +392,27 @@ priv fn window(asks: std.sync.Channel<Ask>, news: std.sync.Channel<News>) -> u8 
         if pace != told || slow != told_slow { told = pace; told_slow = slow; let _ = asks.try_send(.Pace { ns: pace, slow }) }
         if app.picked != asked {
             asked = app.picked
-            if asked is .Some(pid) { if app.find(pid) is .Some(i) { let _ = asks.try_send(.About { pid, start_us: app.snap.procs[i].start_us }) } }
+            if asked is .Some(pid) { let _ = asks.try_send(.About { pid, start_us: app.picked_us }) }
+        }
+        app.covered = closed || (!seen && !opening)
+        // Clear the desk shows the list as it is from the moment it opens.
+        if (app.sheet == .Desk) != desk_open {
+            desk_open = !desk_open
+            if desk_open { read_desk(mut app, mut apps); scene.invalidate() }
         }
         while news.try_recv() is .Ok(item) {
-            match move item { .Reading(s) => { app.take(move s); told_menu = false; if app.resting != 0 || app.settings.still { app.settle() } }, .About(d) => { app.detail = move d; scene.invalidate() } }
+            match move item {
+                .Reading(s) => {
+                    app.take(move s)
+                    let at = std.perf.now_ns()
+                    let desk_due = desk_at == 0 || desk_open || at - desk_at >= DESK_NS
+                    if desk_due { desk_at = at }
+                    look_around(mut app, mut apps, desk_due)
+                    told_menu = false
+                    if app.resting != 0 || app.settings.still { app.settle() }
+                }
+                .About(d) => { app.detail_arrived(move d); scene.invalidate() }
+            }
             // Half a second early, or a redraw would often wait for one more reading.
             if app.resting == 0 || std.perf.now_ns() - drawn + 500_000_000 >= app.resting * 1_000_000_000 { drawn = std.perf.now_ns(); scene.invalidate() }
         }
@@ -304,6 +421,16 @@ priv fn window(asks: std.sync.Channel<Ask>, news: std.sync.Channel<News>) -> u8 
         app.h = size.h
         let now = std.perf.now_ns()
         if app.order is .Some(o) { carry_out(mut app, o); scene.invalidate() }
+        if !app.todo.is_empty() { carry_todo(mut app, asks); scene.invalidate() }
+        if !app.desk.quitting.is_empty() && now - quit_look >= QUIT_LOOK_NS {
+            // The first look only starts the clock.
+            let since = if quit_look == 0 { 0.0 } else { std.num.min((now - quit_look).to_f64() / 1.0e9, 1.0).to_f32() }
+            quit_look = now
+            let open: u64 = 0
+            for q in app.desk.quitting { if Native.alive(q.0, q.1) != 0 { open += 1 } }
+            app.desk_watch(open, since)
+            if app.desk.quitting.is_empty() { quit_look = 0; read_desk(mut app, mut apps); scene.invalidate(); let _ = asks.try_send(.Now) }
+        }
         let stage = app.ending.stage
         if stage == .Wait || stage == .Stuck {
             app.watch(Native.alive(app.ending.pid, app.ending.start_us) != 0, ((now - last).to_f64() / 1.0e9).to_f32())
@@ -320,18 +447,19 @@ priv fn window(asks: std.sync.Channel<Ask>, news: std.sync.Channel<News>) -> u8 
         last = now
         moving = app.advance(dt)
         if paused != app.paused { paused = app.paused; told_menu = false }
+        if app.menu_stale { app.menu_stale = false; told_menu = false }
         if !told_menu {
             // Paused only says so while the window is there. Closed, the reading goes on.
-            let words = std.bytes.of_str(app.menu_text(app.paused && !closed))
-            Native.menu(words.view_of(), app.snap.system.pressure)
+            tell_menu(app, app.paused && !closed, mut plan)
             told_menu = true
         }
+        // Read while closed too: a click may want no window.
+        let pid = Native.chosen()
+        if pid != 0 { from_menu(mut app, pid, plan); scene.invalidate() }
         if closed && !opening {
             moving = false
             continue()
         }
-        let pid = Native.chosen()
-        if pid == SETTINGS { app.sheet = .Settings; scene.invalidate() } else if pid != 0 { app.sheet = .None; app.act(.Reveal(pid)); scene.invalidate() }
         if opening {
             told_menu = false
             opened = now

@@ -1,0 +1,68 @@
+/// The overnight card: what the battery did during a long sleep, and what ran.
+namespace nabz
+
+/// The card shows when the battery fell this many points, or a process took this much CPU time.
+pub const NIGHT_FALL: u32 = 5
+pub const NIGHT_RAN_NS: u64 = 60_000_000_000
+
+/// A process that ran while the Mac slept and still does.
+pub struct Ran { pub pid: u32 = 0, pub name: str = "", pub cpu_s: f32 = 0.0 }
+
+pub struct Card {
+    /// The wake it tells of. 0: no card.
+    pub woke_us: u64 = 0
+    /// "Slept 7 h 40 min, battery 84% to 56%".
+    pub title: str = ""
+    pub rows: Vec<Ran> = []
+}
+
+/// Under the list on the card.
+pub const NIGHT_NOTE: str = "Only processes still running are shown"
+
+pub fn worth_telling(n: Night) -> bool {
+    if n.woke_us == 0 { return false }
+    if n.on_power == 0 && n.after != 0 && n.before >= n.after + NIGHT_FALL { return true }
+    for i in 0..std.num.min(n.count, 5u32).to_u64() { if n.ran[i].cpu_ns >= NIGHT_RAN_NS { return true } }
+    false
+}
+
+pub fn night_title(n: Night) -> str {
+    let how = if n.on_power != 0 { ", on power" } else if n.before != 0 && n.after != 0 { ", battery ${n.before}% to ${n.after}%" } else { "" }
+    "Slept ${span_text(n.slept_s)}$how"
+}
+
+/// The last long sleep, as macOS has it now.
+pub fn App.night_arrived(mut a: App, n: Night) {
+    a.night = n
+    a.fill_card()
+}
+
+/// Names are looked up by pid and start time, so a reused pid is never blamed.
+pub fn App.fill_card(mut a: App) {
+    let was = a.card.woke_us
+    let n = a.night
+    if !worth_telling(n) || n.woke_us == a.night_seen {
+        a.card = Card {}
+    } else {
+        let card = Card { woke_us: n.woke_us, title: night_title(n) }
+        let now = a.live()
+        for i in 0..std.num.min(n.count, 5u32).to_u64() {
+            let r = n.ran[i]
+            for k in 0..now.procs.len() {
+                if now.procs[k].pid != r.pid || now.procs[k].start_us != r.start_us { continue }
+                card.rows.push(Ran { pid: r.pid, name: full_name(now.procs[k]), cpu_s: (r.cpu_ns.to_f64() / 1.0e9).to_f32() })
+                break
+            }
+        }
+        a.card = move card
+    }
+    if was != a.card.woke_us { a.menu_stale = true }
+}
+
+/// "Ran while asleep", never that it caused anything.
+pub fn App.night_words(a: App) -> str {
+    if a.card.woke_us == 0 { return "" }
+    if a.card.rows.is_empty() { return a.card.title.clone() }
+    let more = a.card.rows.len() - 1
+    "Ran while asleep: ${a.card.rows[0].name}${if more == 0 { "" } else { " +$more" }}"
+}

@@ -11,6 +11,7 @@ enum {
     NABZ_COARSE = 8,    // figures came from ps (another user's process): mem is RSS, CPU steps by 10 ms
     NABZ_DISK = 16,     // disk_read and disk_write are known (never for other users' processes)
     NABZ_NET = 32,      // net_in and net_out are known
+    NABZ_AWAKE = 64,    // holds a power assertion, at least 10 s old, that keeps the Mac or its screen awake
 };
 enum { NABZ_ROLE_NONE, NABZ_ROLE_TAB, NABZ_ROLE_GPU, NABZ_ROLE_NETWORK, NABZ_ROLE_STORAGE, NABZ_ROLE_AUDIO,
        NABZ_ROLE_VIDEO, NABZ_ROLE_UTILITY, NABZ_ROLE_EXTENSION, NABZ_ROLE_CRASH, NABZ_ROLE_XPC };
@@ -28,8 +29,13 @@ typedef struct {
     uint64_t disk_read, disk_write; // bytes since start
     uint64_t energy_nj;             // CPU energy since start, 0 where the chip does not count it; known with NABZ_DISK
     uint64_t net_in, net_out;       // bytes since Nabz first looked; read at nabz_system.net_at_ns
-} nabz_proc;           // 168 bytes
-_Static_assert(sizeof(nabz_proc) == 168, "sample.blood mirrors this");
+    uint64_t wakeups;               // interrupt and idle wake-ups since start; known with NABZ_DISK
+    uint32_t label_len, port_count; // port_count is all of them, ports holds the lowest eight
+    uint16_t ports[8];              // TCP ports it listens on, ascending, each once. Own processes only
+    uint32_t ports_any, pad;        // bit i: ports[i] listens on all interfaces, not only on this Mac
+    uint8_t label[64];              // what a runtime runs, "my-shop" for a node process; empty when unknown. As name
+} nabz_proc;           // 272 bytes
+_Static_assert(sizeof(nabz_proc) == 272, "sample.blood mirrors this");
 
 typedef struct {
     uint64_t at_ns;
@@ -62,6 +68,8 @@ typedef struct {
 int32_t nabz_sample(nabz_system *sys, nabz_core *cores, size_t core_cap, nabz_proc *procs, size_t proc_cap, uint32_t slow);
 // Executable path and arguments (NEVER the environment) of one process. Text is "path\0arg0 arg1 ...". 0 when gone.
 int32_t nabz_detail(uint32_t pid, uint64_t start_us, uint8_t *out, size_t cap);
+// Why this process keeps the Mac awake, in its own words. 0 when it does not, or gives no reason.
+int32_t nabz_awake_reason(uint32_t pid, uint8_t *out, size_t cap);
 // 0 while the app's window is minimised, hidden or fully covered.
 uint32_t nabz_window_visible(void);
 // The only calls that act on another process. See end.m for everything they refuse. Main thread.
@@ -88,10 +96,16 @@ uint32_t nabz_chosen(void);      // pid clicked in the menu since last asked, or
 uint32_t nabz_untouched_s(void); // seconds since anyone touched this Mac's keyboard or pointer. Needs no permission.
 void nabz_relax(void);           // gives unused heap pages back
 #define NABZ_SETTINGS 0xffffffffu // from nabz_chosen: Settings, not a process
+#define NABZ_NIGHT 0xfffffffeu    // the overnight card
+#define NABZ_DESK 0xfffffffdu     // Clear the desk
+#define NABZ_NEWS 0xfffffffcu     // a newer version: open its page
 // First line: the menu bar text. Then "name\tfigure\tthousandths\tnote" for a vital, "pid\tname\tfigure" for an app.
 // Under Memory, one line of what it is made of: "parts", then "thousandths of total\tfigure" for App, Wired,
 // Compressed and Cached, then the swap figure. "–" is unknown. A note on Memory means pressure.
-void nabz_menu(const uint8_t *text, size_t len, uint32_t pressure); // pressure as in NabzSystem: the dot's colour
+// "status\ttag\twords\ttooltip\t" is a line of its own after Memory; tag is one of the numbers above, or a pid.
+// An app row may have a fourth and fifth field: the tooltip, and "" ("pid\tname\tfigure\ttooltip\t").
+// The vial is filled to level, 0 to 1, and turns red from 65%, or when pressure (as in nabz_system) is high.
+void nabz_menu(const uint8_t *text, size_t len, uint32_t pressure, float level);
 void nabz_quit_on_close(uint32_t on);
 
 // prefs.m. Kept in Nabz's own preferences. The login item is only touched when somebody asks for it.
@@ -102,3 +116,30 @@ uint32_t nabz_login(void);
 uint32_t nabz_set_login(uint32_t on);
 void nabz_watch_launch(void);        // before the window opens
 uint32_t nabz_opened_at_login(void); // macOS started Nabz, not a person
+
+// life.m. What goes on around the processes. Main thread only.
+void nabz_watch_life(void);       // once, after the window opens: starts noting sleep, wake and which app is in front
+
+// The last sleep of an hour or more. CPU time is of the person's own processes that ran before and after it.
+typedef struct {
+    uint64_t slept_s, woke_us;    // woke_us 0: nothing to tell
+    uint32_t before, after;       // battery percent; 0 unknown
+    uint32_t on_power, count;     // on_power: plugged in at sleep or at wake. count: how many ran at least a second
+    struct { uint32_t pid, pad; uint64_t start_us, cpu_ns; } ran[5]; // most first
+} nabz_night;
+void nabz_last_night(nabz_night *out);
+
+// Apps with a Dock icon, except Finder and Nabz. Returns how many.
+typedef struct { uint32_t pid, unused_s; uint64_t start_us; } nabz_desk_app; // unused_s: since it was last in front, at most since Nabz started
+uint32_t nabz_desk(nabz_desk_app *out, size_t cap);
+
+void nabz_copy(const uint8_t *text, size_t len);
+uint32_t nabz_reveal(uint32_t pid, uint64_t start_us); // its app or program in Finder. 0 when it could not
+void nabz_open_port(uint32_t port);                    // http://localhost:port in the browser
+
+// Off unless the person turned it on. Then one GET a day to GitHub's public list of releases, without anything
+// about the person or the Mac. Never downloads or installs anything.
+void nabz_news_on(uint32_t on);
+int32_t nabz_news(uint8_t *out, size_t cap); // "0.3" when that is newer than this and was not dismissed, else 0
+void nabz_news_open(void);
+void nabz_news_dismiss(void);

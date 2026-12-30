@@ -136,7 +136,7 @@ test "vim: / types into the search, Return goes back to the list, Esc clears" {
 
 test "choices survive a restart, nonsense does not" {
     let a = nabz.App {}
-    a.restore([nabz.UNSET; 13])
+    a.restore([nabz.UNSET; 14])
     assert a.settings == nabz.Settings {} && a.pace == 1 && a.lens == .Cpu && a.sort == .Cpu
     a.act(.Pace(2))
     a.act(.Look(.Disk))
@@ -147,9 +147,80 @@ test "choices survive a restart, nonsense does not" {
     let b = nabz.App {}
     b.restore(a.prefs())
     assert b.pace == 2 && b.lens == .Disk && b.sort == .Write && b.settings.still && b.settings.bar == .Memory && b.settings.bar_pace == 3
-    b.restore([99; 13])
+    b.restore([99; 14])
     assert b.pace == 2 && b.lens == .Disk && b.sort == .Write
     // A sort of another tile has no column here.
-    b.restore([0, 0, 0, 0, 1, 0, 0, 6, -5, 3, 5, 7, 9])
+    b.restore([0, 0, 0, 0, 1, 0, 0, 6, -5, 3, 5, 7, 9, 0])
     assert b.sorts[0] == .Cpu && b.sorts[1] == .Memory
+}
+
+/// A second and a half of readings, so there is something to look back at.
+priv fn later(mut app: nabz.App, n: u64) {
+    for i in 1..=n {
+        let s: nabz.Snapshot = app.live().to_owned()
+        s.at_s += i
+        app.take(move s)
+    }
+}
+
+test "Esc from the search field: leaves it, clears it, closes, unpicks, leaves the past" {
+    let app = nabz.App { w: 1240.0, h: 820.0 }
+    stage(mut app, "default")
+    later(mut app, 5)
+    let sh = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<nabz.Msg>(2048, 1240.0, 820.0)
+    send(mut scene, mut sh, mut app, .Tick { now_ns: 16_666_667 })
+    key(mut scene, mut sh, mut app, .Char { ch: 'h' }, ui.Mods { shift: true })
+    assert app.mode() == .Rewound
+    app.act(.Sheet(.Settings))
+    app.pick(700)
+    scene.invalidate()
+    keys(mut scene, mut sh, mut app, "/")
+    send(mut scene, mut sh, mut app, .Commit { text: "zed" })
+    assert !scene.focused().is_none() && app.query == "zed"
+    key(mut scene, mut sh, mut app, .Escape)
+    assert scene.focused().is_none() && app.query == "zed" && app.sheet == .Settings
+    key(mut scene, mut sh, mut app, .Escape)
+    assert app.query == "" && app.sheet == .Settings
+    key(mut scene, mut sh, mut app, .Escape)
+    assert app.sheet == .None && app.picked == .Some(700)
+    key(mut scene, mut sh, mut app, .Escape)
+    assert app.picked.is_none() && app.mode() == .Rewound
+    key(mut scene, mut sh, mut app, .Escape)
+    assert app.mode() == .Live
+}
+
+test "the new keys: colon, H, L, m, p, o and the copy chord as the window gets them" {
+    let app = nabz.App { w: 1240.0, h: 820.0 }
+    stage(mut app, "default")
+    later(mut app, 5)
+    let sh = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<nabz.Msg>(2048, 1240.0, 820.0)
+    send(mut scene, mut sh, mut app, .Tick { now_ns: 16_666_667 })
+    key(mut scene, mut sh, mut app, .Char { ch: ':' }, ui.Mods { shift: true })
+    assert !scene.focused().is_none() && app.query == ":"
+    send(mut scene, mut sh, mut app, .Commit { text: "80" })
+    assert app.query == ":80"
+    key(mut scene, mut sh, mut app, .Escape)
+    key(mut scene, mut sh, mut app, .Escape)
+    assert app.query == ""
+    key(mut scene, mut sh, mut app, .Char { ch: 'h' }, ui.Mods { shift: true })
+    key(mut scene, mut sh, mut app, .Char { ch: 'H' }, ui.Mods { shift: true })
+    assert app.back() == .Some(2u64)
+    key(mut scene, mut sh, mut app, .Char { ch: 'l' }, ui.Mods { shift: true })
+    assert app.back() == .Some(1u64)
+    keys(mut scene, mut sh, mut app, "p")
+    assert app.mode() == .Live && !app.paused
+    keys(mut scene, mut sh, mut app, "m")
+    assert app.mode() == .Marked
+    keys(mut scene, mut sh, mut app, "m")
+    assert app.mode() == .Live
+    app.pick(700)
+    scene.invalidate()
+    keys(mut scene, mut sh, mut app, "yp")
+    assert app.note == "Copied the PID" && !app.paused && app.todo.len() == 1
+    keys(mut scene, mut sh, mut app, "yy")
+    keys(mut scene, mut sh, mut app, "yc")
+    keys(mut scene, mut sh, mut app, "o")
+    assert app.todo.len() > 1
 }

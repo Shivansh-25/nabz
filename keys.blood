@@ -2,18 +2,18 @@
 namespace nabz
 
 /// The right side shows one of these in place of the vitals.
-@derive(Copy, Eq) pub enum Sheet { None, Settings, Keys }
+@derive(Copy, Eq) pub enum Sheet { None, Settings, Keys, Desk }
 
-@derive(Copy, Eq) pub enum Choice { QuitOnClose, StayLive, Still }
+@derive(Copy, Eq) pub enum Choice { QuitOnClose, StayLive, Still, News }
 
 /// Figures beside the pressure dot in the menu bar.
-@derive(Copy, Eq) pub enum Bar { Both, Cpu, Memory, Dot }
+@derive(Copy, Eq) pub enum Bar { Both, Cpu, Memory, Vial }
 
 /// Seconds between menu bar readings that can be chosen.
 pub const BAR_PACES: [u64; 4] = [2, 5, 10, 30]
-priv const BARS: [Bar; 4] = [Bar.Both, Bar.Cpu, Bar.Memory, Bar.Dot]
+priv const BARS: [Bar; 4] = [Bar.Both, Bar.Cpu, Bar.Memory, Bar.Vial]
 
-pub fn Bar.index(b: Bar) -> u64 { match b { .Both => 0, .Cpu => 1, .Memory => 2, .Dot => 3 } }
+pub fn Bar.index(b: Bar) -> u64 { match b { .Both => 0, .Cpu => 1, .Memory => 2, .Vial => 3 } }
 
 /// An empty store means these defaults.
 @derive(Copy, Eq) pub struct Settings {
@@ -25,10 +25,12 @@ pub fn Bar.index(b: Bar) -> u64 { match b { .Both => 0, .Cpu => 1, .Memory => 2,
     pub stay_live: bool = false
     /// The liquid jumps to its level.
     pub still: bool = false
+    /// Look once a day whether a newer Nabz is out.
+    pub news: bool = false
 }
 
 /// Names in the store, in the order of `App.prefs`.
-pub const PREFS: [str; 13] = ["quitOnClose", "menuShows", "stayLive", "still", "pace", "shape", "lens", "sortCpu", "sortMemory", "sortDisk", "sortNetwork", "sortBattery", "menuPace"]
+pub const PREFS: [str; 14] = ["quitOnClose", "menuShows", "stayLive", "still", "pace", "shape", "lens", "sortCpu", "sortMemory", "sortDisk", "sortNetwork", "sortBattery", "menuPace", "news"]
 pub const UNSET: i32 = -1
 
 priv const SORTS: [Sort; 8] = [Sort.Cpu, Sort.Memory, Sort.Name, Sort.Read, Sort.Write, Sort.Down, Sort.Up, Sort.Power]
@@ -50,16 +52,16 @@ priv fn sorts_of(l: Lens) -> Vec<Sort> {
 }
 
 /// Everything worth keeping for the next start.
-pub fn App.prefs(a: App) -> [i32; 13] {
+pub fn App.prefs(a: App) -> [i32; 14] {
     let s = a.settings
-    let out = [flag(s.quit_on_close), s.bar.index().to_i32(), flag(s.stay_live), flag(s.still), a.pace.to_i32(), shape_ix(a.shape).to_i32(), a.lens.index().to_i32(), 0, 0, 0, 0, 0, s.bar_pace.to_i32()]
+    let out = [flag(s.quit_on_close), s.bar.index().to_i32(), flag(s.stay_live), flag(s.still), a.pace.to_i32(), shape_ix(a.shape).to_i32(), a.lens.index().to_i32(), 0, 0, 0, 0, 0, s.bar_pace.to_i32(), flag(s.news)]
     for i in 0..LENSES.len { out[7 + i] = sort_ix(a.sorts[i]) }
     out
 }
 
 /// Takes stored values over. Anything missing or out of range keeps its default.
-pub fn App.restore(mut a: App, p: [i32; 13]) {
-    a.settings = Settings { quit_on_close: p[0] == 1, stay_live: p[2] == 1, still: p[3] == 1 }
+pub fn App.restore(mut a: App, p: [i32; 14]) {
+    a.settings = Settings { quit_on_close: p[0] == 1, stay_live: p[2] == 1, still: p[3] == 1, news: p[13] == 1 }
     if p[1] >= 0 && p[1] < 4 { a.settings.bar = BARS[p[1].to_u64()] }
     if p[12] >= 0 && p[12] < 4 { a.settings.bar_pace = p[12].to_u64() }
     if p[4] >= 0 && p[4] < PACES.len.to_i32() { a.pace = p[4].to_u64() }
@@ -78,13 +80,14 @@ pub fn App.choose(mut a: App, c: Choice, on: bool) {
         .QuitOnClose => a.settings.quit_on_close = on
         .StayLive => a.settings.stay_live = on
         .Still => { a.settings.still = on; if on { a.settle() } }
+        .News => { a.settings.news = on; if !on { a.news = ""; a.menu_stale = true } }
     }
 }
 
 // ---- Vim, the basics ----
 
-/// Ctrl+D and Ctrl+U come as `Msg.Page`.
-pub const VIM_KEYS: str = "jkhlgGEd/?yn"
+/// Ctrl+D and Ctrl+U come as `Msg.Page`. "p" comes as `Msg.Pause`.
+pub const VIM_KEYS: str = "jkhlgGEd/?ynHL:moc"
 
 fn App.place(a: App) -> Option<u64> {
     let .Some(pid) = a.picked else { return .None }
@@ -107,7 +110,7 @@ pub fn App.page(mut a: App, by: f32) {
 }
 
 /// One typed character. Nothing here can end a process: `dd` only asks, and `y` answers the
-/// polite question. Force has no key.
+/// polite question. Force has no key. With no question open, `y` starts copying.
 pub fn App.vim(mut a: App, ch: u32) {
     let first = a.pending
     a.pending = 0
@@ -116,14 +119,27 @@ pub fn App.vim(mut a: App, ch: u32) {
         if ch == 'y' { if a.ending.stage == .Ask { a.act(.EndNow(false)) } } else if ch == 'n' { a.act(.EndCancel) }
         return
     }
+    // The offer to force is a question too: "y" must not turn into copying under it.
+    if a.ending.stage == .Stuck && ch == 'y' { return }
     if first == 0 && (ch == 'g' || ch == 'd') { a.pending = ch; return }
+    if first == 'y' {
+        match ch {
+            'y' => { a.copy_picked(.Path); return }
+            'p' => { a.copy_picked(.Pid); return }
+            'c' => { a.copy_picked(.Command); return }
+            _ => {}
+        }
+    } else if ch == 'y' {
+        if a.chosen().is_some() { a.pending = ch }
+        return
+    }
     let at = a.place()
     if first == 'g' && ch == 'g' { a.go(0); return }
     if first == 'd' && ch == 'd' {
         let .Some(i) = at else { return }
         let r = a.rows[i]
         // In the row, like a click on its ×. A row without × says why nothing happens.
-        if a.snap.procs[r.ix.to_u64()].can_end != 0 { a.say("${a.snap.procs[r.ix.to_u64()].name} cannot be ended from here") } else { a.act(.EndRow(r.pid)); a.show_picked() }
+        if a.rewound { a.act(.EndRow(r.pid)) } else if a.snap.procs[r.ix.to_u64()].can_end != 0 { a.say("${a.snap.procs[r.ix.to_u64()].name} cannot be ended from here") } else { a.act(.EndRow(r.pid)); a.show_picked() }
         return
     }
     match ch {
@@ -140,6 +156,12 @@ pub fn App.vim(mut a: App, ch: u32) {
         }
         'E' => if a.shape != .Flat { a.act(.OpenAll(!a.any_open())) }
         '/' => a.focus = .Search
+        // A search that starts with the colon of a port.
+        ':' => { a.act(.Search(":")); a.focus = .Search }
+        'H' => a.act(.Back(1))
+        'L' => a.act(.Back(-1))
+        'm' => a.act(.Mark)
+        'o' => a.act(.Open)
         '?' => a.act(.Sheet(.Keys))
         _ => {}
     }

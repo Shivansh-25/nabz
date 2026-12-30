@@ -1,0 +1,124 @@
+namespace nabz
+
+/// A made-up busy Mac: 1,100 processes, of which in every reading 220 change their CPU, 90 their
+/// memory, 60 read or write, 25 use the network, and 8 end while 8 others start. 14 cores.
+priv struct Busy { rng: u32 = 0x2545f491, next_pid: u32 = 100, procs: Vec<Proc> = [] }
+
+priv fn Busy.roll(mut b: Busy, below: u32) -> u32 {
+    let x = b.rng
+    x ^= x << 13
+    x ^= x >> 17
+    x ^= x << 5
+    b.rng = x
+    x % below
+}
+
+priv fn Busy.born(mut b: Busy) -> Proc {
+    b.next_pid += 1
+    let pid = b.next_pid
+    let long = b.roll(6) == 0
+    let p = Proc { pid, ppid: 1, resp: pid - b.roll(5), uid: 501, start_us: 1_700_000_000_000_000 + pid.to_u64(), mem: (b.roll(400) + 1).to_u64() << 20, threads: b.roll(40) + 1, flags: MEASURED | DISK, name: if long { "com.apple.WebKit.WebContent.helper $pid" } else { "process $pid" }, flow: [0.0, 0.0, UNKNOWN, UNKNOWN, 0.0] }
+    if b.roll(40) == 0 { p.label = "my-shop"; p.ports.push(3000 + b.roll(100)); p.port_count = 1 }
+    p
+}
+
+priv fn Busy.tick(mut b: Busy, n: u64) -> Snapshot {
+    if b.procs.is_empty() { for _ in 0..1100u32 { let p = b.born(); b.procs.push(move p) } }
+    for _ in 0..220u32 { let i = b.roll(1100).to_u64(); b.procs[i].cpu = b.roll(1000).to_f32() / 10.0 }
+    for _ in 0..90u32 { let i = b.roll(1100).to_u64(); b.procs[i].mem += (b.roll(64) + 8).to_u64() << 20 }
+    for _ in 0..60u32 { let i = b.roll(1100).to_u64(); b.procs[i].flow[0] = b.roll(5_000_000).to_f32(); b.procs[i].flow[4] = b.roll(3000).to_f32() / 1000.0 }
+    for _ in 0..25u32 { let i = b.roll(1100).to_u64(); b.procs[i].flow[2] = b.roll(2_000_000).to_f32(); b.procs[i].flow[3] = b.roll(200_000).to_f32() }
+    for _ in 0..8u32 { let i = b.roll(1100).to_u64(); b.procs[i] = b.born() }
+    let loads: Vec<f32> = []
+    let kinds: Vec<str> = []
+    for c in 0..14u32 { loads.push(b.roll(100).to_f32() / 100.0); kinds.push(if c < 10 { "Performance" } else { "Efficiency" }) }
+    Snapshot { loads, kinds, procs: b.procs.clone(), at_s: 1_800_000_000 + n, system: System { mem_total: 24 << 30 }, flow: [1.0, 2.0, 3.0, 4.0, 5.0] }
+}
+
+test "300 readings of 1,100 busy processes stay under 2 MB" {
+    let b = Busy {}
+    let t = Tape {}
+    let spent: u64 = 0
+    let worst: u64 = 0
+    for n in 0..300u64 {
+        let s = b.tick(n)
+        let from = std.perf.now_ns()
+        t.push(s)
+        let took = std.perf.now_ns() - from
+        spent += took
+        worst = std.num.max(worst, took)
+    }
+    let held = t.len()
+    let used = t.used_bytes()
+    let taken = t.bytes()
+    let from = std.perf.now_ns()
+    let last = t.rebuild(t.len() - 1)
+    let one_back = std.perf.now_ns() - from
+    let line = "tape: $held readings, $used bytes used, $taken bytes allocated; push ${spent / 300 / 1000} us on average, ${worst / 1000} us at most; rebuilding the newest ${one_back / 1000} us"
+    provide { std.sys.Host } { std.sys.Stdio.eprintln(line) }
+    assert held == HISTORY && last.procs.len() == 1100
+    assert taken < 2_000_000
+    // Twice as long again, so freed places are used and nothing creeps.
+    for n in 300..900u64 { t.push(b.tick(n)) }
+    let later = t.bytes()
+    provide { std.sys.Host } { std.sys.Stdio.eprintln("tape after 900 readings: ${t.len()} held, ${t.used_bytes()} used, $later allocated") }
+    assert t.len() == HISTORY && later < 2_000_000
+}
+
+/// What the window loop does with a reading while closed, the menu included.
+test "a reading of 1,100 processes is taken quickly" {
+    let b = Busy {}
+    let a = App {}
+    let _ = b.tick(0)
+    for i in 0..5u64 { b.procs[i * 100].flags |= AWAKE }
+    let spent: u64 = 0
+    for n in 0..320u64 {
+        let s = b.tick(n)
+        let from = std.perf.now_ns()
+        a.take(move s)
+        let words = a.menu_text(false)
+        if n >= 20 { spent += std.perf.now_ns() - from }
+        assert words.len() > 0
+    }
+    let tape: Tape = Tape {}
+    let pushing: u64 = 0
+    for n in 0..320u64 {
+        let s = b.tick(n)
+        let from = std.perf.now_ns()
+        tape.push(s)
+        if n >= 20 { pushing += std.perf.now_ns() - from }
+    }
+    provide { std.sys.Host } { std.sys.Stdio.eprintln("take and menu ${spent / 300 / 1000} us a reading, of which the tape ${pushing / 300 / 1000} us") }
+}
+
+/// Far beyond a busy Mac: everything changes in every reading, so the oldest must go early.
+test "past its cap the tape keeps fewer readings, and they still come back" {
+    let t = Tape {}
+    let procs: Vec<Proc> = []
+    for k in 0..3000u32 { procs.push(Proc { pid: 100 + k, ppid: 1, start_us: k.to_u64() + 1, name: "p$k", flags: MEASURED }) }
+    for n in 0..120u64 {
+        for k in 0..procs.len() {
+            procs[k].mem = (n + k + 1) << 24
+            procs[k].cpu = ((n + k) % 90).to_f32()
+            procs[k].flow[0] = ((n + 1) * 1000).to_f32()
+        }
+        // Each reading one ends for good.
+        procs.truncate(3000 - n - 1)
+        t.push(Snapshot { procs: procs.clone(), at_s: n })
+    }
+    let held = t.len()
+    assert held < 120 && held > 10 && t.used_bytes() <= TAPE_BYTES
+    for i in [0u64, held / 2, held - 1] {
+        let back = t.rebuild(i)
+        let n = t.at_s(i)
+        assert n == 120 - held + i && back.procs.len() == 3000 - n - 1
+        for p in back.procs {
+            // Memory is kept within 0.5%.
+            let want = (n + p.pid.to_u64() - 100 + 1) << 24
+            assert p.mem <= want && want - p.mem <= want / 200 + 1024 && p.name == "p${p.pid - 100}"
+        }
+    }
+    let used = t.used_bytes()
+    let taken = t.bytes()
+    provide { std.sys.Host } { std.sys.Stdio.eprintln("cap: $held readings of 3,000 held, $used bytes used, $taken allocated") }
+}

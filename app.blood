@@ -5,7 +5,10 @@ pub const PANEL_W: f32 = 340.0
 pub const PAD: f32 = 16.0
 pub const TOP_H: f32 = 52.0
 pub const FOOT_H: f32 = 36.0
-pub const HISTORY: u64 = 90
+/// Readings the tape keeps at most, and the graphs show: the same ones, so dragging is exact.
+pub const HISTORY: u64 = 300
+/// The newest of them, for a graph too small for all. No graph has fewer places.
+pub const SPARK: u64 = 90
 pub const PACES: [u64; 3] = [1, 2, 5]
 
 /// Seconds between menu bar readings: what was chosen, less often once nobody has touched the Mac for `away` seconds.
@@ -35,6 +38,40 @@ pub fn rest_pace(chosen: u64, away: u64) -> u64 { std.num.max(chosen, if away < 
     Vim(u32), Page(f32)
     /// Leaves the search field and keeps what it found.
     LeaveSearch
+    /// Escape inside the search field: leaves it, or closes an open question.
+    SearchEsc
+    /// Dragging on a graph, at 0 to 1 across it.
+    Seek(f32)
+    /// The pointer is over a graph, at the reading so many ago, or left it.
+    Aim(Option<u64>)
+    /// Readings older, or newer below 0.
+    Back(i32)
+    Live
+    /// Sets the mark, or takes it away.
+    Mark
+    /// The picked process: copy, show its program in Finder, open its port.
+    Copy(What), ShowFile, Open
+    /// Ticks an app of Clear the desk, or asks the ticked ones to close.
+    DeskTick(u32), DeskQuit
+    DismissNight, OpenNews, DismissNews
+}
+
+/// The list is one of these at a time.
+@derive(Copy, Eq) pub enum Mode { Live, Rewound, Marked }
+
+@derive(Copy, Eq) pub enum What { Path, Pid, Command }
+
+/// Something for the window loop to do, as `order` is. The model itself never touches the system.
+pub enum Do {
+    Copy(str)
+    /// Read the path or arguments first, then copy.
+    CopyDetail { pid: u32, start_us: u64 }
+    ShowFile { pid: u32, start_us: u64 }
+    OpenPort(u32)
+    /// Ask an app to close, politely.
+    QuitApp { pid: u32, start_us: u64 }
+    OpenNews
+    DismissNews
 }
 
 /// The liquid in one core's vessel. Same fields as the shader's channels.
@@ -79,8 +116,9 @@ pub struct Ending {
 /// Seconds a process gets to close by itself before force is offered.
 pub const PATIENCE: f32 = 3.0
 
-/// Text about the picked process that is read on demand.
-pub struct Detail { pub pid: u32 = 0, pub path: str = "", pub args: str = "" }
+/// Text about the picked process that is read on demand. `awake` is its own reason for keeping the
+/// Mac awake.
+pub struct Detail { pub pid: u32 = 0, pub start_us: u64 = 0, pub path: str = "", pub args: str = "", pub awake: str = "" }
 
 pub struct App {
     pub snap: Snapshot = Snapshot {}
@@ -135,26 +173,98 @@ pub struct App {
     pub time: f32 = 0.0
     pub w: f32 = 0.0
     pub h: f32 = 0.0
+    /// The newest reading's memory pressure, 0 to 1. `press` follows the moment shown.
+    pub live_press: f32 = 0.0
+    /// Start time of the picked process, so a reused pid is not taken for it.
+    pub picked_us: u64 = 0
+    pub todo: Vec<Do> = []
+    /// What to copy once the detail has been read.
+    pub wanted: Option<(u32, u64, What)> = .None
+    /// Looking back: `snap` is then a past reading, `ahead` the newest one, `seq` the one shown.
+    pub tape: Tape = Tape {}
+    pub rewound: bool = false
+    pub ahead: Snapshot = Snapshot {}
+    pub seq: u64 = 0
+    /// Pids shown that have ended since.
+    pub gone_rows: std.Set<u32> = std.Set.new()
+    pub marked: bool = false
+    pub mark: Mark = Mark {}
+    pub since: Since = Since {}
+    pub desk: Desk = Desk {}
+    pub night: Night = Night {}
+    pub card: Card = Card {}
+    /// The wake whose card was dismissed.
+    pub night_seen: u64 = 0
+    /// A newer version, "0.3", or nothing.
+    pub news: str = ""
+    /// Who keeps the Mac awake at the moment shown.
+    pub awake: Vec<Awake> = []
+    pub shake: Shake = Shake {}
+    /// The reading under the pointer on a graph, as readings ago.
+    pub aim: Option<u64> = .None
+    /// A graph was dragged in this run, so it need not say that it can be.
+    pub dragged: bool = false
+    /// The window is minimised, hidden, covered or closed.
+    pub covered: bool = false
+    /// The menu changed without a new reading.
+    pub menu_stale: bool = false
 }
 
-pub fn App.used(a: App) -> u64 { a.snap.system.mem_app + a.snap.system.mem_wired + a.snap.system.mem_compressed }
+pub fn used_of(s: System) -> u64 { s.mem_app + s.mem_wired + s.mem_compressed }
+
+/// Memory in use at the moment shown.
+pub fn App.used(a: App) -> u64 { used_of(a.snap.system) }
+
+/// The average load of the cores.
+pub fn load_of(loads: [f32]) -> f32 {
+    let sum: f32 = 0.0
+    for i in 0..loads.len { sum += std.num.clamp(loads[i], 0.0, 1.0) }
+    if loads.len == 0 { 0.0 } else { sum / loads.len.to_f32() }
+}
+
+priv fn press_of(s: System) -> f32 {
+    let free = s.available
+    if free > 0 { 1.0 - std.num.min(free, 100u32).to_f32() / 100.0 } else { (used_of(s).to_f64() / std.num.max(s.mem_total, 1u64).to_f64()).to_f32() }
+}
+
+pub fn App.mode(a: App) -> Mode { if a.rewound { .Rewound } else if a.marked { .Marked } else { .Live } }
+
+/// Whether the CPU and memory columns show growth since the mark.
+pub fn App.compares(a: App) -> bool { a.marked && (a.lens == .Cpu || a.lens == .Memory) }
+
+/// "Since 14:22: 3 new, 1 ended, +1.2 GB".
+pub fn App.since_words(a: App) -> str {
+    if !a.marked { return "" }
+    "Since ${short_clock(a.mark.at_s, a.mark.zone_s)}: ${a.since.new} new, ${a.since.ended} ended, ${delta_text(a.since.mem)}"
+}
+
+/// The footer's words while half a chord waits for its second key.
+pub fn App.chord_words(a: App) -> str {
+    match a.pending { 'd' => "d again asks to end it", 'y' => "Copy: y path, p PID, c command", _ => "" }
+}
 
 pub fn App.find(a: App, pid: u32) -> Option<u64> {
     for i in 0..a.snap.procs.len() { if a.snap.procs[i].pid == pid { return .Some(i) } }
     .None
 }
 
-priv fn push_past(mut past: Vec<f32>, x: f32) {
-    if past.len() >= HISTORY { let _ = try { past.remove(0)? } catch { std.NotFound { .. } => 0.0 } }
-    past.push(x)
+/// Wake-ups of all processes that say, and who has the most.
+priv fn count_wakes(mut s: Snapshot) {
+    let most: f32 = -1.0
+    s.wakes = -1.0
+    s.waker = 0
+    for i in 0..s.procs.len() {
+        let w = s.procs[i].wakes
+        if w < 0.0 { continue }
+        s.wakes = std.num.max(s.wakes, 0.0) + w
+        if w > most { most = w; s.waker = s.procs[i].pid }
+    }
 }
 
-/// A new reading arrived.
-pub fn App.take(mut a: App, move s: Snapshot) {
-    a.snap = move s
+/// Takes the moment shown into the cores and figures. `still` puts everything where it is heading.
+pub fn App.show_figures(mut a: App, still: bool) {
     let n = a.snap.loads.len()
     while a.vessels.len() < n { a.vessels.push(Vessel {}) }
-    let sum: f32 = 0.0
     for i in 0..n {
         let x = std.num.clamp(a.snap.loads[i], 0.0, 1.0)
         let v = a.vessels[i]
@@ -163,38 +273,77 @@ pub fn App.take(mut a: App, move s: Snapshot) {
         if jump > 0.12 { v.stir = std.num.min(1.0, v.stir + jump * 0.7) }
         v.goal = x
         a.vessels[i] = v
-        sum += x
     }
-    a.cpu = if n == 0 { 0.0 } else { sum / n.to_f32() }
-    let total = std.num.max(a.snap.system.mem_total, 1u64)
-    push_past(mut a.cpu_past, a.cpu)
-    let free = a.snap.system.available
-    a.press = if free > 0 { 1.0 - std.num.min(free, 100u32).to_f32() / 100.0 } else { (a.used().to_f64() / total.to_f64()).to_f32() }
-    push_past(mut a.press_past, a.press)
-    if a.flow_past.len() >= HISTORY { let _ = try { a.flow_past.remove(0)? } catch { std.NotFound { .. } => [0.0f32; 5] } }
-    a.flow_past.push(a.snap.flow)
-    if a.lens == .Battery && a.snap.system.battery == 0 { a.look(.Cpu) }
+    a.cpu = load_of(a.snap.loads.view_of())
+    a.press = press_of(a.snap.system)
+    a.awake = awake_of(a.snap.procs.view_of())
+    if still { a.settle() }
+}
+
+/// A new reading arrived. While looking back it only goes into the tape and the graphs.
+pub fn App.take(mut a: App, move s: Snapshot) {
+    count_wakes(mut s)
+    if a.desk.since_s == 0 { a.desk.since_s = s.at_s }
+    a.tape.push(s)
+    let kept = a.tape.len()
+    a.live_press = press_of(s.system)
+    push_past(mut a.cpu_past, load_of(s.loads.view_of()), kept)
+    push_past(mut a.press_past, a.live_press, kept)
+    while a.flow_past.len() >= kept { let _ = try { a.flow_past.remove(0)? } catch { std.NotFound { .. } => [0.0f32; 5] } }
+    a.flow_past.push(s.flow)
+    let battery = s.system.battery
+    if a.rewound { a.ahead = move s } else { a.snap = move s; a.show_figures(false) }
+    if a.lens == .Battery && battery == 0 { a.look(.Cpu) }
     a.look_for_return()
     a.ready = true
+    if a.marked { a.since = a.mark.since(a.snap) }
+    a.fill_card()
+    // The view looked at does not move.
+    if a.rewound { a.find_ended(); return }
     if a.asking() && a.find(a.ending.pid).is_none() { a.ending = Ending {} }
+    a.keep_pick()
     if a.picked is .Some(pid) { if a.find(pid).is_none() { a.picked = .None } }
+    a.start_tremble()
     a.arrange()
+}
+
+priv fn push_past(mut past: Vec<f32>, x: f32, kept: u64) {
+    while !past.is_empty() && past.len() >= kept { let _ = try { past.remove(0)? } catch { std.NotFound { .. } => 0.0 } }
+    past.push(x)
+}
+
+/// Drops the pick when its pid now belongs to another process.
+pub fn App.keep_pick(mut a: App) {
+    let .Some(pid) = a.picked else { return }
+    let .Some(i) = a.find(pid) else { return }
+    if a.picked_us != 0 && a.snap.procs[i].start_us != a.picked_us { a.picked = .None }
 }
 
 /// Rebuilds the list. While the pointer rests on it, surviving rows keep their order.
 pub fn App.arrange(mut a: App) {
     let none: Vec<Row> = []
     let still = a.held || (a.ending.in_row && a.asking())
-    a.rows = build(a.snap.procs.view_of(), a.shape, a.sort, a.open, a.query, if still { a.rows.view_of() } else { none.view_of() })
+    let grown: Vec<Growth> = []
+    if a.marked { grown = a.mark.all(a.snap.procs.view_of()) }
+    a.rows = build(a.snap.procs.view_of(), a.shape, a.sort, a.open, a.query, if still { a.rows.view_of() } else { none.view_of() }, grown.view_of(), a.compares())
+    for i in 0..a.rows.len() { a.rows[i].ended = a.gone_rows.contains(a.rows[i].pid) }
 }
 
 pub fn App.act(mut a: App, msg: Msg) {
+    // Half a chord does not survive doing something else.
+    match msg { .Look(_) | .Pick(_) | .Sheet(_) | .Step(_) | .Seek(_) | .Back(_) | .Live | .Mark | .Search(_) => a.pending = 0, _ => {} }
     match msg {
         .Shape(s) => { a.shape = s; a.scroll = 0.0; a.rows.clear(); a.arrange() }
-        .Look(l) => { a.sheet = .None; if l != .Battery || a.snap.system.battery != 0 { a.look(l) } }
+        .Look(l) => { a.sheet = .None; a.aim = .None; if l != .Battery || a.live().system.battery != 0 { a.look(l) } }
         .SortBy(s) => { a.sort = s; a.sorts[a.lens.index()] = s; a.scroll = 0.0; a.rows.clear(); a.arrange() }
         .Search(q) => { a.query = q.clone(); a.scroll = 0.0; a.rows.clear(); a.arrange() }
-        .Sheet(s) => a.sheet = if a.sheet == s { .None } else { s }
+        .Sheet(s) => {
+            // The graph under the pointer may go away with no word from it.
+            a.aim = .None
+            a.sheet = if a.sheet == s { .None } else { s }
+            // Clear the desk is about now.
+            if a.sheet == .Desk { a.go_live(); a.open_desk() }
+        }
         .Choose(c, on) => a.choose(c, on)
         .Bar(b) => a.settings.bar = b
         .BarPace(i) => a.settings.bar_pace = std.num.min(i, BAR_PACES.len - 1)
@@ -202,7 +351,8 @@ pub fn App.act(mut a: App, msg: Msg) {
         .Vim(ch) => a.vim(ch)
         .Page(by) => a.page(by)
         .LeaveSearch => { a.focus = .List; if a.place().is_none() { a.go(0) } }
-        .ClearSearch => { a.focus = .List; if a.pending != 0 { a.pending = 0 } else if a.sheet != .None && !a.asking() { a.sheet = .None } else if a.asking() { a.ending = Ending {} } else if a.query != "" { a.query = ""; a.arrange() } else { a.picked = .None } }
+        .SearchEsc => { if a.questioned() { a.ending = Ending {} } else { a.focus = .List; a.pending = 0 } }
+        .ClearSearch => a.escape()
         .Toggle(pid) => {
             if a.open.contains(pid) { let _ = a.open.remove(pid) } else { let _ = a.open.insert(pid) }
             a.arrange()
@@ -219,12 +369,14 @@ pub fn App.act(mut a: App, msg: Msg) {
         .Unpick => { if a.asking() { a.ending = Ending {} }; a.picked = .None }
         .End => {
             let .Some(pid) = a.picked else { return }
+            if a.rewound { a.say(NOT_THEN.clone()); return }
             if a.ending.stage == .Idle || a.ending.in_row { a.ask(pid, false) }
         }
-        .EndRow(pid) => a.ask(pid, true)
+        .EndRow(pid) => { if a.rewound { a.say(NOT_THEN.clone()) } else { a.ask(pid, true) } }
         .EndCancel => a.ending = Ending {}
         .EndHelpers => a.ending.with_helpers = !a.ending.with_helpers
         .EndNow(force) => {
+            if a.rewound { return }
             // Force is an answer to "still running", never the first move.
             if (a.ending.stage == .Ask && !force) || (a.ending.stage == .Stuck && force && !a.ending.force) {
                 a.ending.stage = .Sent
@@ -244,10 +396,141 @@ pub fn App.act(mut a: App, msg: Msg) {
             a.show_picked()
         }
         .Pace(i) => { a.pace = std.num.min(i, PACES.len - 1); a.paused = false }
-        .Pause => a.paused = !a.paused
+        // "p" is also the second key of "yp", and leads back to now.
+        .Pause => {
+            if a.pending == 'y' { a.pending = 0; a.copy_picked(.Pid) } else if a.rewound { a.go_live() } else { a.paused = !a.paused }
+        }
         .Hold(on) => { if a.held != on { a.held = on; if !on { a.arrange() } } }
         .Stir { ix, x } => if !a.settings.still && ix < a.vessels.len() { a.vessels[ix].contact = std.num.clamp(x, 0.0, 1.0); a.vessels[ix].stir = std.num.max(a.vessels[ix].stir, 0.8) }
+        .Seek(x) => { a.dragged = true; a.seek(x) }
+        .Aim(back) => a.aim = back
+        .Back(by) => a.step_back(by)
+        .Live => a.go_live()
+        .Mark => { if a.marked { a.unmark() } else { a.set_mark() } }
+        .Copy(what) => a.copy_picked(what)
+        .ShowFile => a.show_file()
+        .Open => a.open_picked()
+        .DeskTick(pid) => a.tick(pid)
+        .DeskQuit => a.quit_ticked()
+        .DismissNight => { a.night_seen = a.night.woke_us; a.fill_card() }
+        .OpenNews => a.todo.push(.OpenNews)
+        .DismissNews => { a.todo.push(.DismissNews); a.news = ""; a.menu_stale = true }
     }
+}
+
+priv const NOT_THEN: str = "Nothing in the past can be ended"
+
+/// A question waits for an answer, the offer to force included.
+priv fn App.questioned(a: App) -> bool { a.asking() || a.ending.stage == .Stuck }
+
+/// One step a press: an open question or half a chord, the search, the right side, then looking back
+/// or the mark.
+priv fn App.escape(mut a: App) {
+    a.focus = .List
+    if a.questioned() { a.ending = Ending {}; return }
+    if a.pending != 0 { a.pending = 0; return }
+    if a.query != "" { a.query = ""; a.scroll = 0.0; a.rows.clear(); a.arrange(); return }
+    if a.sheet != .None { a.sheet = .None; return }
+    if a.picked is .Some(pid) {
+        a.picked = .None
+        // A pick that the moment shown does not have is not on screen.
+        if a.find(pid).is_some() { return }
+    }
+    if a.rewound { a.go_live() } else if a.marked { a.unmark() }
+}
+
+priv fn App.set_mark(mut a: App) {
+    if !a.ready { return }
+    a.go_live()
+    a.mark = Mark.of(a.snap)
+    a.marked = true
+    a.since = a.mark.since(a.snap)
+    a.scroll = 0.0
+    a.rows.clear()
+    a.arrange()
+}
+
+priv fn App.unmark(mut a: App) {
+    a.marked = false
+    a.mark = Mark {}
+    a.scroll = 0.0
+    a.rows.clear()
+    a.arrange()
+}
+
+// ---- The picked process ----
+
+/// The picked process, when the moment shown has it.
+pub fn App.chosen(a: App) -> Option<u64> { if a.picked is .Some(pid) { a.find(pid) } else { .None } }
+
+/// Puts the path, PID or command line on the clipboard.
+pub fn App.copy_picked(mut a: App, what: What) {
+    let .Some(i) = a.chosen() else { return }
+    let p: view Proc = a.snap.procs[i]
+    let pid = p.pid
+    let start_us = p.start_us
+    if what == .Pid { a.todo.push(.Copy("$pid")); a.say("Copied the PID"); return }
+    if a.detail.pid == pid && a.detail.start_us == start_us {
+        let text = if what == .Path { a.detail.path.clone() } else { a.detail.args.clone() }
+        if text != "" { a.todo.push(.Copy(move text)); a.copied(what, true); return }
+    }
+    if a.has_ended(pid) { a.say("It has ended, only its PID is left"); return }
+    a.wanted = .Some((pid, start_us, what))
+    a.todo.push(.CopyDetail { pid, start_us })
+}
+
+priv fn App.copied(mut a: App, what: What, ok: bool) {
+    let name = match what { .Path => "path", .Pid => "PID", .Command => "command line" }
+    a.say(if ok { "Copied the $name" } else { "macOS does not give its $name" })
+}
+
+/// The sampler read the text about one process. A copy that waited for it goes ahead.
+pub fn App.detail_arrived(mut a: App, move d: Detail) {
+    a.detail = d
+    let .Some((pid, start_us, what)) = a.wanted else { return }
+    if a.detail.pid != pid || a.detail.start_us != start_us { return }
+    a.wanted = .None
+    let text = if what == .Path { a.detail.path.clone() } else { a.detail.args.clone() }
+    if text == "" { a.copied(what, false); return }
+    a.todo.push(.Copy(move text))
+    a.copied(what, true)
+}
+
+priv fn App.show_file(mut a: App) {
+    let .Some(i) = a.chosen() else { return }
+    let pid = a.snap.procs[i].pid
+    if a.has_ended(pid) { a.say("It has ended"); return }
+    a.todo.push(.ShowFile { pid, start_us: a.snap.procs[i].start_us })
+}
+
+/// The port `Msg.Open` opens for the picked process: the one its row shows while it still listens on
+/// it, else its lowest. 0 when it listens on none or has ended.
+pub fn App.port_to_open(a: App) -> u32 {
+    let .Some(i) = a.chosen() else { return 0 }
+    let pid = a.snap.procs[i].pid
+    let start_us = a.snap.procs[i].start_us
+    if a.has_ended(pid) { return 0 }
+    let wanted: u32 = 0
+    for r in a.rows { if r.pid == pid { wanted = r.port } }
+    let port: u32 = 0
+    let now = a.live()
+    for k in 0..now.procs.len() {
+        let p: view Proc = now.procs[k]
+        if p.pid != pid || p.start_us != start_us || p.ports.is_empty() { continue }
+        port = p.ports[0]
+        for x in p.ports { if x == wanted { port = x } }
+    }
+    port
+}
+
+/// Opens localhost at the port it listens on now, or else shows its program in Finder.
+priv fn App.open_picked(mut a: App) {
+    let .Some(i) = a.chosen() else { return }
+    if a.has_ended(a.snap.procs[i].pid) { a.say("It has ended"); return }
+    let port = a.port_to_open()
+    if port == 0 { a.show_file(); return }
+    a.todo.push(.OpenPort(port))
+    a.say("Opened localhost:$port")
 }
 
 fn App.step(mut a: App, by: i32) {
@@ -285,13 +568,14 @@ fn App.ask(mut a: App, pid: u32, in_row: bool) {
     // An order already given is followed to its end.
     if a.ending.stage == .Sent || a.ending.stage == .Wait { return }
     let .Some(i) = a.find(pid) else { return }
-    if a.snap.procs[i].can_end != 0 { return }
+    if a.rewound || a.snap.procs[i].can_end != 0 { return }
     a.ending = Ending { stage: .Ask, pid, start_us: a.snap.procs[i].start_us, name: a.snap.procs[i].name.clone(), in_row }
 }
 
 fn App.pick(mut a: App, pid: u32) {
     if a.picked != .Some(pid) && a.asking() { a.ending = Ending {} }
     a.picked = .Some(pid)
+    a.picked_us = if a.find(pid) is .Some(i) { a.snap.procs[i].start_us } else { 0 }
 }
 
 pub fn App.asking(a: App) -> bool { a.ending.stage == .Ask || a.ending.stage == .Failed }
@@ -311,14 +595,19 @@ pub fn App.watch(mut a: App, alive: bool, dt: f32) {
     if a.ending.stage != .Wait && a.ending.stage != .Stuck { return }
     a.ending.waited += dt
     if a.ending.stage == .Wait && a.ending.waited >= PATIENCE {
+        // No force is offered over a view of the past.
+        if alive && a.rewound { a.say("${a.ending.name} is still open"); a.ending = Ending {}; return }
         a.ending.stage = .Stuck
         // Forcing needs more words than a row holds, so the panel takes over.
-        if alive && a.ending.in_row { a.ending.in_row = false; a.picked = .Some(a.ending.pid) }
+        if alive && a.ending.in_row { a.ending.in_row = false; a.pick(a.ending.pid) }
     }
     if alive { return }
     let name = a.ending.name.clone()
     a.gone_us = a.ending.start_us
-    for p in a.snap.procs { if p.name == name && p.start_us > a.gone_us { a.gone_us = p.start_us } }
+    let now = a.live()
+    let newest = a.gone_us
+    for i in 0..now.procs.len() { if now.procs[i].name == name && now.procs[i].start_us > newest { newest = now.procs[i].start_us } }
+    a.gone_us = newest
     a.gone = name.clone()
     a.ending = Ending {}
     a.say("$name has ended")
@@ -328,7 +617,8 @@ pub fn App.watch(mut a: App, alive: bool, dt: f32) {
 fn App.look_for_return(mut a: App) {
     if a.gone == "" { return }
     let back: u32 = 0
-    for p in a.snap.procs { if p.name == a.gone && p.start_us > a.gone_us { back = p.pid } }
+    let now = a.live()
+    for i in 0..now.procs.len() { if now.procs[i].name == a.gone && now.procs[i].start_us > a.gone_us { back = now.procs[i].pid } }
     if back != 0 { a.say("${a.gone} was started again (PID $back)") }
     if back != 0 || a.note_age > 8.0 { a.gone = "" }
 }
@@ -377,6 +667,7 @@ pub fn App.advance(mut a: App, dt: f32) -> bool {
     let used = a.used().to_f64()
     if (used - a.shown_mem).abs() > 5.0e7 { a.shown_mem += (used - a.shown_mem) * ease.to_f64(); moving = true } else { a.shown_mem = used }
     if (a.press - a.shown_press).abs() > 0.004 { a.shown_press += (a.press - a.shown_press) * ease; moving = true } else { a.shown_press = a.press }
+    if a.shake_on(dt) { moving = true }
     if moving { a.time += dt }
     moving
 }
@@ -387,44 +678,7 @@ pub fn App.settle(mut a: App) {
     a.shown_cpu = a.cpu
     a.shown_mem = a.used().to_f64()
     a.shown_press = a.press
-}
-
-/// The menu bar and its menu, laid out as native/nabz.h says: the figures, then CPU and memory, each
-/// with the three apps that use most of it. Memory also says what it is made of.
-pub fn App.menu_text(a: App, paused: bool) -> str {
-    if !a.ready { return "–" }
-    let s = a.snap.system
-    let cpu = "${fixed((a.cpu * 100.0).to_f64(), 0)}%"
-    let mem = size_text(a.used())
-    // A blank as wide as a digit, so the menu bar does not shift between 9% and 10%.
-    let pad = if a.cpu < 0.095 { "\u{2007}" } else { "" }
-    let short = match a.settings.bar { .Dot => "", _ => if paused { "Paused" } else { match a.settings.bar { .Cpu => "$pad$cpu", .Memory => mem.clone(), _ => "$pad$cpu  $mem" } } }
-    let state = match s.pressure { 2 => "Pressure is high", 4 => "Pressure is critical", _ => "" }
-    let known = s.mem_total > 0
-    let total = std.num.max(s.mem_total, 1u64).to_f64()
-    let full = a.used().to_f64() / total
-    let out = "$short\nCPU\t$cpu\t${fixed((a.cpu * 1000.0).to_f64(), 0)}\t${if paused { "Paused" } else { "" }}"
-    out.push(top_rows(a, .Cpu))
-    let of = if known { "${fixed(a.used().to_f64() / 1073741824.0, 1)} of ${fixed(s.mem_total.to_f64() / 1073741824.0, 0)} GB" } else { "–" }
-    out.push("\nMemory\t$of\t${fixed(full * 1000.0, 0)}\t$state")
-    let parts = [s.mem_app, s.mem_wired, s.mem_compressed, s.mem_cached]
-    out.push("\nparts")
-    for i in 0..parts.len { out.push("\t${fixed(parts[i].to_f64() / total * 1000.0, 0)}\t${if known { size_text(parts[i]) } else { "–" }}") }
-    out.push("\t${if known { size_text(s.swap_used) } else { "–" }}")
-    out.push(top_rows(a, .Memory))
-    out
-}
-
-priv fn top_rows(a: App, by: Sort) -> str {
-    let shut: std.Set<u32> = std.Set.new()
-    let none: Vec<Row> = []
-    let rows = build(a.snap.procs.view_of(), .Owner, by, shut, "", none.view_of())
-    let out = ""
-    for i in 0..std.num.min(rows.len(), 3u64) {
-        let r = rows[i]
-        out.push("\n${r.pid}\t${a.snap.procs[r.ix.to_u64()].name}\t${if by == .Cpu { percent_text(r.cpu) } else { size_text(r.mem) }}")
-    }
-    out
+    a.shake = Shake {}
 }
 
 pub fn fixed(v: f64, places: u64) -> str {

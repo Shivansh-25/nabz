@@ -46,6 +46,11 @@ static float noise2(float2 p) {
     float high = mix(dot(grad2(i + float2(0, 1)), f - float2(0, 1)), dot(grad2(i + float2(1, 1)), f - float2(1, 1)), k.x);
     return 0.5f + 0.75f * mix(low, high, k.y);
 }
+// Many wake-ups a second: a fine tremble on the surface for a moment. x and amp in points, turns is
+// how many waves have gone by.
+static float shiver(float x, float amp, float turns) {
+    return amp * (0.65f * sin(PI2 * (x / 18.0f - turns)) + 0.35f * sin(PI2 * (x / 11.0f + 1.3f * turns)));
+}
 static float2 turned(float2 p) { return float2(0.8f * p.x + 0.6f * p.y, 0.8f * p.y - 0.6f * p.x); }
 
 // Bends a wave softly before it reaches the lid (up) or the floor (down).
@@ -72,10 +77,12 @@ fragment QuadFOut vessel_fs(NABZ_IN) {
     NABZ_CLIP
     float alpha = float(q.fill.w);
     float level = float(q.fill.x) / max(alpha, 1e-4f);
-    float3 wave = float3(float(q.fill.y) / max(alpha, 1e-4f), float(q.fill.z) / max(alpha, 1e-4f), float(q.second_ink.x));
+    float turns = float(q.fill.z) / max(alpha, 1e-4f), tremble = float(q.second_ink.x);
     float stir = float(q.second_ink.y);
     uint bits = uint(float(q.second_ink.z) + 0.5f);
     float seed = float(bits & 31u);
+    // The first wave leans with the slosh. Each vessel keeps its own shape in the other two.
+    float3 wave = float3(float(q.fill.y) / max(alpha, 1e-4f), 1.4f * fract(seed * 0.61f) - 0.7f, 0.8f * fract(seed * 0.83f) - 0.4f);
     bool hot = (bits & 32u) != 0u, bar = (bits & 1024u) != 0u;
     float time = float(q.border.x) - 1.0f;
     float turn = time / 8.0f;
@@ -124,10 +131,10 @@ fragment QuadFOut vessel_fs(NABZ_IN) {
         float dx = (p.x - float(q.radii.x) * size.x) / clamp(size.x * .16f, 7.f, 48.f);
         float wake = min(9.f, size.y * .08f) * stir * (1.f - dx * dx) * exp(-.5f * dx * dx);
         if (bar) wake += 2.4f * stir * sin(abs(dx) * 4.5f - 18.f * turn * PI2) * exp(-abs(dx) * .54f);
-        float s = brim ? 0.0f : held(wake + swell(p.x, size.x, wave, stir, seed, turn), up, below);
+        float s = brim ? 0.0f : held(wake + swell(p.x, size.x, wave, stir, seed, turn) + shiver(p.x, tremble, turns), up, below);
         // The far edge of the surface, seen from slightly above.
         float lip = brim ? 0.0f : min(clamp(size.x * 0.03f + 2.0f, 1.0f, 6.0f), min(up, below));
-        float back = top - lip + (brim ? 0.0f : held(wake * .78f + swell(p.x + 23.0f, size.x, wave * 0.8f, stir * 0.8f, seed + 1.7f, turn), up, below));
+        float back = top - lip + (brim ? 0.0f : held(wake * .78f + swell(p.x + 23.0f, size.x, wave * 0.8f, stir * 0.8f, seed + 1.7f, turn) + shiver(p.x, tremble, turns), up, below));
         float front = top + s;
         back = min(back, front - 0.4f * lip);
         wet = clamp(0.5f + (p.y - front) / (2.0f * aa), 0.0f, 1.0f);

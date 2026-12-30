@@ -1,0 +1,348 @@
+/// The last readings, small enough to keep, and able to give any of them back.
+///
+/// Who a process is gets written once. Each reading holds only what differs from the one before it,
+/// and `base` is everything as it was before the oldest reading still held. Kept in memory only.
+///
+/// What comes back is rounded: CPU to 0.1% of a core, a process's memory within 0.5%, its rates and
+/// watts within 0.4%, core loads to 1/255. The machine's own figures are exact. CPU time and each
+/// process's wake-ups are not kept.
+namespace nabz
+
+/// Past this the oldest readings go early, so history can never grow without end.
+pub const TAPE_BYTES: u64 = 1_850_000
+
+/// What changed about one process in one reading.
+priv const CPU_BIT: u8 = 1
+priv const MEM_BIT: u8 = 2
+priv const FLAGS_BIT: u8 = 4
+priv const THREADS_BIT: u8 = 8
+priv const FLOW_BIT: u8 = 16
+priv const BORN_BIT: u8 = 32
+priv const GONE_BIT: u8 = 64
+
+/// What few processes have.
+priv struct Extra { label: str, ports: [u16; 8], count: u32, held: u32, any: u32 }
+
+/// Identity, and what hardly ever changes. A change of it counts as one process going and one coming.
+priv struct Who {
+    pid: u32 = 0
+    ppid: u32 = 0
+    resp: u32 = 0
+    uid: u32 = 0
+    start_us: u64 = 0
+    role: u8 = 0
+    can_end: u8 = 0
+    name: str = ""
+    extra: Option<Box<Extra>> = .None
+}
+
+/// The figures of one process, rounded.
+@derive(Copy) priv struct Vals {
+    alive: bool = false
+    flags: u8 = 0
+    threads: u16 = 0
+    /// Tenths of a percent.
+    cpu: u16 = 0
+    /// KiB.
+    mem: u32 = 0
+    flow: [u16; 5] = [0u16; 5]
+}
+
+priv struct Frame {
+    seq: u64
+    at_s: u64
+    zone_s: i32
+    system: System
+    flow: [f32; 5]
+    wakes: f32
+    waker: u32
+    /// The number of cores and their loads, then one record per changed process.
+    data: Vec<u8>
+}
+
+pub struct Tape {
+    priv frames: std.VecDeque<Frame> = std.VecDeque.new()
+    priv who: Vec<Who> = []
+    priv base: Vec<Vals> = []
+    priv last: Vec<Vals> = []
+    /// The reading that last had each slot.
+    priv seen: Vec<u32> = []
+    /// Slot of each live pid.
+    priv at: std.Map<u32, u32> = std.Map.new()
+    priv free: Vec<u32> = []
+    priv kinds: Vec<str> = []
+    priv scratch: Vec<u8> = []
+    priv seq: u64 = 0
+    /// Bytes in the frames, and in names and what hangs on them.
+    priv frame_bytes: u64 = 0
+    priv name_bytes: u64 = 0
+}
+
+pub fn Tape.len(t: Tape) -> u64 { t.frames.len() }
+
+/// The number of the reading at `i`, 0 being the oldest. It stays when older ones go.
+pub fn Tape.seq_of(t: Tape, i: u64) -> u64 { if t.frames.get(i) is .Some(f) { f.seq } else { 0 } }
+
+/// Where the reading numbered `seq` is now, if it is still held.
+pub fn Tape.find(t: Tape, seq: u64) -> Option<u64> {
+    let n = t.frames.len()
+    if n == 0 { return .None }
+    let first = t.seq_of(0)
+    if seq < first || seq - first >= n { return .None }
+    .Some(seq - first)
+}
+
+priv fn heap_of(s: str) -> u64 { if s.len() > 23 { s.len() } else { 0 } }
+
+priv fn Who.heap(w: Who) -> u64 {
+    let n = heap_of(w.name)
+    if w.extra is .Some(b) { let e: view Extra = b.view(); n += std.mem.size_of<Extra>() + heap_of(e.label) }
+    n
+}
+
+/// What the tape holds, in bytes, without the room its lists keep spare.
+pub fn Tape.used_bytes(t: Tape) -> u64 {
+    let slot = std.mem.size_of<Who>() + 2 * std.mem.size_of<Vals>() + 4
+    let used = t.who.len() - t.free.len()
+    t.frame_bytes + t.name_bytes + used * slot + t.at.len() * 16
+}
+
+/// Everything the tape has taken from the heap: the above and the spare room.
+pub fn Tape.bytes(t: Tape) -> u64 {
+    t.frame_bytes + t.name_bytes + t.frames.capacity() * std.mem.size_of<Frame>() - t.frames.len() * std.mem.size_of<Frame>()
+        + t.who.cap() * std.mem.size_of<Who>() + (t.base.cap() + t.last.cap()) * std.mem.size_of<Vals>()
+        + t.seen.cap() * 4 + t.free.cap() * 4 + t.scratch.cap() + t.at.len() * 24
+}
+
+// ---- Rounding ----
+
+/// A rate or power as sign, exponent and seven bits. Unknown stays -1.
+priv fn squeeze(x: f32) -> u16 { (std.u32.saturating_add(std.f32.to_bits(x), 32768) >> 16).to_u16() }
+
+priv fn spread(x: u16) -> f32 { std.f32.from_bits(x.to_u32() << 16) }
+
+priv fn rounded(p: Proc, held: Vals) -> Vals {
+    let cpu: u16 = if p.cpu > 0.0 { (std.num.min(p.cpu, 6553.0) * 10.0 + 0.5).to_u16() } else { 0 }
+    let mem = std.num.min((std.u64.saturating_add(p.mem, 512)) / 1024, 4294967295u64).to_u32()
+    // A footprint that only trembles is not news.
+    let off = if mem > held.mem { mem - held.mem } else { held.mem - mem }
+    if held.alive && off <= held.mem / 200 { mem = held.mem }
+    let flow = [0u16; 5]
+    for k in 0..FLOWS { flow[k] = squeeze(p.flow[k]) }
+    Vals { alive: true, flags: (p.flags & 255).to_u8(), threads: std.num.min(p.threads, 65535u32).to_u16(), cpu, mem, flow }
+}
+
+// ---- Records ----
+
+priv fn put16(mut d: Vec<u8>, x: u16) { d.push((x & 255).to_u8()); d.push((x >> 8).to_u8()) }
+
+priv fn put32(mut d: Vec<u8>, x: u32) { put16(mut d, (x & 65535).to_u16()); put16(mut d, (x >> 16).to_u16()) }
+
+priv fn get16(d: [u8], i: u64) -> u16 { d[i].to_u16() | (d[i + 1].to_u16() << 8) }
+
+priv fn get32(d: [u8], i: u64) -> u32 { get16(d, i).to_u32() | (get16(d, i + 2).to_u32() << 16) }
+
+/// Writes what turns `was` into `now`. Nothing when they are alike.
+priv fn record(mut d: Vec<u8>, slot: u32, was: Vals, now: Vals, born: bool) {
+    let bits: u8 = if born { BORN_BIT } else { 0 }
+    if now.cpu != was.cpu { bits |= CPU_BIT }
+    if now.mem != was.mem { bits |= MEM_BIT }
+    if now.flags != was.flags { bits |= FLAGS_BIT }
+    if now.threads != was.threads { bits |= THREADS_BIT }
+    let flows: u8 = 0
+    for k in 0..FLOWS { if now.flow[k] != was.flow[k] { flows |= (1u32 << k.to_u32()).to_u8() } }
+    if flows != 0 { bits |= FLOW_BIT }
+    if bits == 0 { return }
+    put16(mut d, slot.to_u16())
+    d.push(bits)
+    if bits & CPU_BIT != 0 { put16(mut d, now.cpu) }
+    if bits & MEM_BIT != 0 { put32(mut d, now.mem) }
+    if bits & FLAGS_BIT != 0 { d.push(now.flags) }
+    if bits & THREADS_BIT != 0 { put16(mut d, now.threads) }
+    if bits & FLOW_BIT != 0 {
+        d.push(flows)
+        for k in 0..FLOWS { if now.flow[k] != was.flow[k] { put16(mut d, now.flow[k]) } }
+    }
+}
+
+/// Moves `vals` on by one reading. Slots of processes that ended in it are added to `gone`.
+priv fn apply(d: [u8], mut vals: Vec<Vals>, mut gone: Vec<u32>) {
+    let i = 1 + d[0].to_u64()
+    while i < d.len {
+        let slot = get16(d, i).to_u64()
+        let bits = d[i + 2]
+        i += 3
+        if bits & GONE_BIT != 0 {
+            vals[slot] = Vals {}
+            gone.push(slot.to_u32())
+            continue()
+        }
+        let v = if bits & BORN_BIT != 0 { Vals { alive: true } } else { vals[slot] }
+        if bits & CPU_BIT != 0 { v.cpu = get16(d, i); i += 2 }
+        if bits & MEM_BIT != 0 { v.mem = get32(d, i); i += 4 }
+        if bits & FLAGS_BIT != 0 { v.flags = d[i]; i += 1 }
+        if bits & THREADS_BIT != 0 { v.threads = get16(d, i); i += 2 }
+        if bits & FLOW_BIT != 0 {
+            let flows = d[i].to_u32()
+            i += 1
+            for k in 0..FLOWS { if flows & (1u32 << k.to_u32()) != 0 { v.flow[k] = get16(d, i); i += 2 } }
+        }
+        vals[slot] = v
+    }
+}
+
+// ---- Writing ----
+
+priv fn same(w: Who, p: Proc) -> bool {
+    if w.start_us != p.start_us || w.ppid != p.ppid || w.resp != p.resp || w.uid != p.uid { return false }
+    if w.role.to_u32() != p.role || w.can_end.to_u32() != p.can_end || w.name != p.name { return false }
+    let plain = p.label == "" && p.port_count == 0
+    let .Some(b) = w.extra else { return plain }
+    let e: view Extra = b.view()
+    if e.label != p.label || e.count != p.port_count || e.any != p.ports_any || e.held.to_u64() != std.num.min(p.ports.len(), 8u64) { return false }
+    for i in 0..e.held.to_u64() { if e.ports[i].to_u32() != p.ports[i] { return false } }
+    true
+}
+
+priv fn who_of(p: Proc) -> Who {
+    let extra: Option<Box<Extra>> = .None
+    if p.label != "" || p.port_count != 0 {
+        let ports = [0u16; 8]
+        let held = std.num.min(p.ports.len(), 8u64)
+        for i in 0..held { ports[i] = p.ports[i].to_u16() }
+        extra = .Some(Box.new(Extra { label: p.label.clone(), ports, count: p.port_count, held: held.to_u32(), any: p.ports_any }))
+    }
+    Who { pid: p.pid, ppid: p.ppid, resp: p.resp, uid: p.uid, start_us: p.start_us, role: std.num.min(p.role, 255u32).to_u8(), can_end: std.num.min(p.can_end, 255u32).to_u8(), name: p.name.clone(), extra }
+}
+
+/// A free place for a newcomer, or none when the tape is full.
+priv fn Tape.place(mut t: Tape, p: Proc) -> Option<u32> {
+    let w = who_of(p)
+    let heap = w.heap()
+    let slot: u32 = 0
+    if !t.free.is_empty() {
+        slot = t.free[t.free.len() - 1]
+        t.free.truncate(t.free.len() - 1)
+        t.who[slot.to_u64()] = move w
+        t.last[slot.to_u64()] = Vals {}
+        t.base[slot.to_u64()] = Vals {}
+    } else {
+        // A record names its slot in two bytes.
+        if t.who.len() >= 65535 { return .None }
+        slot = t.who.len().to_u32()
+        t.who.push(move w)
+        t.last.push(Vals {})
+        t.base.push(Vals {})
+        t.seen.push(0)
+    }
+    t.name_bytes += heap
+    .Some(slot)
+}
+
+priv fn Tape.leave(mut t: Tape, slot: u32, mut d: Vec<u8>) {
+    put16(mut d, slot.to_u16())
+    d.push(GONE_BIT)
+    t.last[slot.to_u64()] = Vals {}
+}
+
+/// Adds a reading and lets the oldest go when there are too many.
+pub fn Tape.push(mut t: Tape, s: Snapshot) {
+    t.seq += 1
+    let tick = (t.seq % 4294967295).to_u32()
+    let d = std.mem.replace(mut t.scratch, [])
+    d.clear()
+    let cores = std.num.min(s.loads.len(), 255u64)
+    d.push(cores.to_u8())
+    for i in 0..cores { d.push((std.num.clamp(s.loads[i], 0.0, 1.0) * 255.0 + 0.5).to_u8()) }
+    if t.kinds.len() != s.kinds.len() { t.kinds = s.kinds.clone() }
+    for i in 0..s.procs.len() {
+        let p: view Proc = s.procs[i]
+        let slot: u32 = 0
+        let born = false
+        let found = t.at.lookup(p.pid)
+        if found is .Some(k) && same(t.who[k.to_u64()], p) { slot = k }
+        else {
+            if found is .Some(k) { t.leave(k, mut d); let _ = t.at.remove(p.pid) }
+            let .Some(k) = t.place(p) else { continue }
+            slot = k
+            born = true
+            t.at.insert(p.pid, k)
+        }
+        let at = slot.to_u64()
+        let was = t.last[at]
+        let now = rounded(p, was)
+        record(mut d, slot, if born { Vals { alive: true } } else { was }, now, born)
+        t.last[at] = now
+        t.seen[at] = tick
+    }
+    for k in 0..t.last.len() {
+        if !t.last[k].alive || t.seen[k] == tick { continue }
+        let pid = t.who[k].pid
+        t.leave(k.to_u32(), mut d)
+        // The pid may belong to a newcomer by now.
+        if t.at.lookup(pid) == .Some(k.to_u32()) { let _ = t.at.remove(pid) }
+    }
+    let data = d.clone()
+    t.scratch = move d
+    t.frame_bytes += std.mem.size_of<Frame>() + data.len()
+    t.frames.push_back(Frame { seq: t.seq, at_s: s.at_s, zone_s: s.zone_s, system: s.system, flow: s.flow, wakes: s.wakes, waker: s.waker, data })
+    while t.frames.len() > 1 && (t.frames.len() > HISTORY || t.used_bytes() > TAPE_BYTES) { t.drop_oldest() }
+}
+
+/// The oldest reading becomes part of `base`, and whoever ended in it is forgotten.
+priv fn Tape.drop_oldest(mut t: Tape) {
+    let .Some(f) = t.frames.pop_front() else { return }
+    t.frame_bytes -= std.mem.size_of<Frame>() + f.data.len()
+    let gone: Vec<u32> = []
+    apply(f.data.view_of(), mut t.base, mut gone)
+    for k in gone {
+        let at = k.to_u64()
+        t.name_bytes -= t.who[at].heap()
+        t.who[at] = Who {}
+        t.free.push(k)
+    }
+}
+
+// ---- Reading back ----
+
+/// The reading at `i`, 0 being the oldest, as it was. Empty when there is none.
+pub fn Tape.rebuild(t: Tape, i: u64) -> Snapshot {
+    let out = Snapshot {}
+    if i >= t.frames.len() { return out }
+    let vals = t.base.clone()
+    let gone: Vec<u32> = []
+    for k in 0..=i { if t.frames.get(k) is .Some(f) { apply(f.data.view_of(), mut vals, mut gone) } }
+    let .Some(f) = t.frames.get(i) else { return out }
+    out.at_s = f.at_s
+    out.zone_s = f.zone_s
+    out.system = f.system
+    out.flow = f.flow
+    out.wakes = f.wakes
+    out.waker = f.waker
+    out.kinds = t.kinds.clone()
+    for c in 0..f.data[0].to_u64() { out.loads.push(f.data[1 + c].to_f32() / 255.0) }
+    // A slot can have been born after this reading, or freed and reused only after it.
+    for k in 0..vals.len() {
+        let v = vals[k]
+        if !v.alive { continue }
+        let w: view Who = t.who[k]
+        let flow = [0.0f32; 5]
+        for j in 0..FLOWS { flow[j] = spread(v.flow[j]) }
+        let p = Proc {
+            pid: w.pid, ppid: w.ppid, resp: w.resp, uid: w.uid, start_us: w.start_us, cpu: v.cpu.to_f32() / 10.0, mem: v.mem.to_u64() * 1024, flow
+            threads: v.threads.to_u32(), flags: v.flags.to_u32(), role: w.role.to_u32(), can_end: w.can_end.to_u32(), name: w.name.clone()
+        }
+        if w.extra is .Some(b) {
+            let e: view Extra = b.view()
+            p.label = e.label.clone()
+            p.port_count = e.count
+            p.ports_any = e.any
+            for j in 0..e.held.to_u64() { p.ports.push(e.ports[j].to_u32()) }
+        }
+        out.procs.push(move p)
+    }
+    out
+}
+
+/// When the reading at `i` was made.
+pub fn Tape.at_s(t: Tape, i: u64) -> u64 { if t.frames.get(i) is .Some(f) { f.at_s } else { 0 } }

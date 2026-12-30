@@ -1,0 +1,90 @@
+/// Mark and compare: what grew since a moment the person chose.
+namespace nabz
+
+/// One process's figures at the mark.
+@derive(Copy) priv struct Start { start_us: u64, cpu_ns: u64, mem: u64, measured: bool }
+
+pub struct Mark {
+    pub at_s: u64 = 0
+    pub zone_s: i32 = 0
+    /// Memory the Mac had in use.
+    pub used: u64 = 0
+    priv seen: std.Map<u32, Start> = std.Map.new()
+}
+
+/// What one process did since the mark. Summed over a row's living processes in `Row`.
+@derive(Copy) pub struct Growth {
+    /// Seconds of CPU time.
+    pub spent: f32 = 0.0
+    /// Bytes of memory, below 0 when it shrank.
+    pub grew: i64 = 0
+    /// Started after the mark. All it did counts.
+    pub fresh: bool = false
+}
+
+/// The line above the list.
+@derive(Copy) pub struct Since {
+    /// Processes running now that were not there at the mark, and the other way round.
+    pub new: u32 = 0
+    pub ended: u32 = 0
+    /// Change of the Mac's memory in use.
+    pub mem: i64 = 0
+    /// CPU seconds of the processes still running.
+    pub spent: f32 = 0.0
+}
+
+pub fn Mark.of(s: Snapshot) -> Mark {
+    let m = Mark { at_s: s.at_s, zone_s: s.zone_s, used: used_of(s.system) }
+    for i in 0..s.procs.len() {
+        let p: view Proc = s.procs[i]
+        m.seen.insert(p.pid, Start { start_us: p.start_us, cpu_ns: p.cpu_ns, mem: p.mem, measured: p.flags & MEASURED != 0 })
+    }
+    m
+}
+
+priv fn signed(now: u64, was: u64) -> i64 { if now >= was { (now - was).to_i64() } else { 0 - (was - now).to_i64() } }
+
+pub fn Mark.growth(m: Mark, p: Proc) -> Growth {
+    let measured = p.flags & MEASURED != 0
+    if m.seen.get_view(p.pid) is .Some(was) && was.start_us == p.start_us {
+        // Figures that were unknown then or are now say nothing about growth.
+        if !measured || !was.measured { return Growth {} }
+        let spent = if p.cpu_ns > was.cpu_ns { ((p.cpu_ns - was.cpu_ns).to_f64() / 1.0e9).to_f32() } else { 0.0 }
+        return Growth { spent, grew: signed(p.mem, was.mem) }
+    }
+    Growth { spent: if measured { (p.cpu_ns.to_f64() / 1.0e9).to_f32() } else { 0.0 }, grew: if measured { p.mem.to_i64() } else { 0 }, fresh: true }
+}
+
+/// The growth of every process of a reading, in its order.
+pub fn Mark.all(m: Mark, procs: [Proc]) -> Vec<Growth> {
+    let out: Vec<Growth> = Vec.with_capacity(procs.len)
+    for i in 0..procs.len { out.push(m.growth(procs[i])) }
+    out
+}
+
+pub fn Mark.since(m: Mark, s: Snapshot) -> Since {
+    let out = Since { mem: signed(used_of(s.system), m.used) }
+    let still: u64 = 0
+    for i in 0..s.procs.len() {
+        let g = m.growth(s.procs[i])
+        out.spent += g.spent
+        if g.fresh { out.new += 1 } else { still += 1 }
+    }
+    out.ended = (m.seen.len() - std.num.min(still, m.seen.len())).to_u32()
+    out
+}
+
+/// "+420 MB". A change within 1 MB is not worth a figure.
+pub fn delta_text(d: i64) -> str {
+    let size = if d < 0 { (0 - d).to_u64() } else { d.to_u64() }
+    if size < 1048576 { return "–" }
+    "${if d < 0 { "−" } else { "+" }}${size_text(size)}"
+}
+
+/// CPU time: "0.4 s", "12 s", "3 min 5 s", "1 h 4 min". "–" for none.
+pub fn spent_text(seconds: f32) -> str {
+    if seconds < 0.05 { return "–" }
+    if seconds < 9.95 { return "${fixed(seconds.to_f64(), 1)} s" }
+    let s = (seconds.to_f64() + 0.5).to_u64()
+    if s < 60 { "$s s" } else if s < 3600 { "${s / 60} min ${s % 60} s" } else { "${s / 3600} h ${s / 60 % 60} min" }
+}

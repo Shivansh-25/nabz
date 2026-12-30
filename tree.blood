@@ -23,6 +23,20 @@ namespace nabz
     pub flow: [f32; 5] = [-1.0f32; 5]
     /// Shown only because something below matches the search.
     pub faint: bool = false
+    /// The listening port to show after the name, 0 for none: the one searched for, else the lowest.
+    pub port: u32 = 0
+    /// Keeps the Mac awake, or hides something below that does.
+    pub awake: bool = false
+    /// Looking back: it has ended since.
+    pub ended: bool = false
+    /// Since the mark: started after it, CPU seconds and memory change, with everything below.
+    pub fresh: bool = false
+    /// Closed, and something below it is new.
+    pub new_below: bool = false
+    pub spent: f32 = 0.0
+    pub grew: i64 = 0
+    /// `spent` and `grew` stand in the CPU and memory columns.
+    pub compares: bool = false
 }
 
 /// Where a sort finds its number in `flow`.
@@ -33,6 +47,7 @@ pub fn flow_of(sort: Sort) -> Option<u64> {
 /// What the row is sorted by, as a number.
 pub fn Row.amount(r: Row, sort: Sort) -> f64 {
     if flow_of(sort) is .Some(k) { return r.flow[k].to_f64() }
+    if r.compares { return if sort == .Memory { r.grew.to_f64() } else { r.spent.to_f64() } }
     if sort == .Memory { r.mem.to_f64() } else { r.cpu.to_f64() }
 }
 
@@ -128,17 +143,62 @@ pub fn lineage(procs: [Proc], shape: Shape, pid: u32) -> Vec<u32> {
 @derive(Copy) priv struct Key {
     /// Position in the previous rows while the order is held, NONE for newcomers.
     rank: u32
+    /// What is sorted by, biggest first.
+    amount: f64
+    /// Settles ties between rates.
     cpu: f32
-    mem: u64
-    /// The rate being sorted by, if it is one.
-    rate: f32
     pid: u32
     ix: u32
 }
 
+/// A number also finds the process that listens on exactly that port.
 priv fn matches(p: Proc, needle: str, number: bool) -> bool {
-    if number && "${p.pid}" == needle { return true }
-    std.text.contains(std.text.lower(p.name), needle) || std.text.contains(std.text.lower(role_name(p.role)), needle)
+    if number {
+        if "${p.pid}" == needle { return true }
+        for port in p.ports { if "$port" == needle { return true } }
+    }
+    std.text.contains(std.text.lower(p.name), needle) || std.text.contains(std.text.lower(p.label), needle) || std.text.contains(std.text.lower(role_name(p.role)), needle)
+}
+
+priv fn port_shown(p: Proc, needle: str) -> u32 {
+    for port in p.ports { if "$port" == needle { return port } }
+    if p.ports.is_empty() { 0 } else { p.ports[0] }
+}
+
+priv fn positive(cpu: f32) -> f32 { if cpu > 0.0 { cpu } else { 0.0 } }
+
+/// Where each of the previous rows was.
+priv fn ranks(procs: [Proc], at: Map<u32, u32>, before: [Row]) -> Vec<u32> {
+    let rank: Vec<u32> = Vec.filled(procs.len(), NONE)
+    for r in 0..before.len() {
+        let i = lookup(at, before[r].pid)
+        if i != NONE { rank[i.to_u64()] = r.to_u32() }
+    }
+    rank
+}
+
+/// The list of a search that starts with ":": only processes with a matching port, flat, lowest
+/// port first.
+priv fn port_rows(procs: [Proc], digits: str, before: [Row], grown: [Growth], compares: bool) -> Vec<Row> {
+    let at = index_of(procs)
+    let rank = ranks(procs, at, before)
+    let found: Vec<(u32, u32, u32, u32)> = []
+    for i in 0..procs.len() {
+        for port in procs[i].ports {
+            if !std.text.starts_with("$port", digits) { continue }
+            found.push((rank[i], port, procs[i].pid, i.to_u32()))
+            break
+        }
+    }
+    found.sort_unstable_by { a, b => let first = a.0.cmp(b.0); if first != .Equal { first } else if a.1 != b.1 { a.1.cmp(b.1) } else { a.2.cmp(b.2) } }
+    let rows: Vec<Row> = []
+    for f in found {
+        let i = f.3.to_u64()
+        let p: view Proc = procs[i]
+        let g = if i < grown.len() { grown[i] } else { Growth {} }
+        rows.push(Row { ix: f.3, pid: p.pid, cpu: positive(p.cpu), mem: p.mem, flow: p.flow, port: f.1, awake: p.flags & AWAKE != 0, fresh: g.fresh, spent: g.spent, grew: g.grew, compares })
+    }
+    rows
 }
 
 priv fn all_digits(s: str) -> bool {
@@ -146,13 +206,15 @@ priv fn all_digits(s: str) -> bool {
     !s.is_empty()
 }
 
-/// The visible lines, top to bottom. A non-empty `before` holds its sibling order.
-pub fn build(procs: [Proc], shape: Shape, sort: Sort, open: std.Set<u32>, query: str, before: [Row]) -> Vec<Row> {
+/// The visible lines, top to bottom. A non-empty `before` holds its sibling order. `grown` is what
+/// each process did since the mark, and `compares` sorts CPU and memory by that.
+pub fn build(procs: [Proc], shape: Shape, sort: Sort, open: std.Set<u32>, query: str, before: [Row], grown: [Growth] = [], compares: bool = false) -> Vec<Row> {
+    let needle = std.text.lower(std.text.trim(query))
+    if std.text.starts_with(needle, ":") { return port_rows(procs, std.text.trim(needle[1..needle.len()]), before, grown, compares) }
     let n = procs.len()
     let at = index_of(procs)
     let up = parents(procs, at, shape)
 
-    let needle = std.text.lower(std.text.trim(query))
     let searching = !needle.is_empty()
     let number = all_digits(needle)
     let hit: Vec<bool> = Vec.filled(n, false)
@@ -164,11 +226,19 @@ pub fn build(procs: [Proc], shape: Shape, sort: Sort, open: std.Set<u32>, query:
     let cpu: Vec<f32> = Vec.with_capacity(n)
     let mem: Vec<u64> = Vec.with_capacity(n)
     let flow: Vec<[f32; 5]> = Vec.with_capacity(n)
+    let spent: Vec<f32> = Vec.with_capacity(n)
+    let grew: Vec<i64> = Vec.with_capacity(n)
+    let awake: Vec<bool> = Vec.with_capacity(n)
+    let fresh: Vec<bool> = Vec.with_capacity(n)
     for i in 0..n {
         // NaN and negative rates count as nothing.
-        cpu.push(if procs[i].cpu > 0.0 { procs[i].cpu } else { 0.0 })
+        cpu.push(positive(procs[i].cpu))
         mem.push(procs[i].mem)
         flow.push(procs[i].flow)
+        spent.push(if i < grown.len() { grown[i].spent } else { 0.0 })
+        grew.push(if i < grown.len() { grown[i].grew } else { 0 })
+        awake.push(procs[i].flags & AWAKE != 0)
+        fresh.push(i < grown.len() && grown[i].fresh)
     }
     let below: Vec<u32> = Vec.filled(n, 0u32)
     let hit_below: Vec<bool> = Vec.filled(n, false)
@@ -183,6 +253,10 @@ pub fn build(procs: [Proc], shape: Shape, sort: Sort, open: std.Set<u32>, query:
         let p = up[c].to_u64()
         cpu[p] = cpu[p] + cpu[c]
         mem[p] = std.u64.saturating_add(mem[p], mem[c])
+        spent[p] = spent[p] + spent[c]
+        grew[p] = grew[p] + grew[c]
+        if awake[c] { awake[p] = true }
+        if fresh[c] { fresh[p] = true }
         for k in 0..FLOWS { if flow[c][k] >= 0.0 { flow[p][k] = std.num.max(flow[p][k], 0.0) + flow[c][k] } }
         below[p] += below[c] + 1
         if hit[c] || hit_below[c] { hit_below[p] = true }
@@ -191,27 +265,27 @@ pub fn build(procs: [Proc], shape: Shape, sort: Sort, open: std.Set<u32>, query:
     }
 
     // One sort of everything, then dealt out to the parents, leaves every sibling list sorted.
-    let rank: Vec<u32> = Vec.filled(n, NONE)
-    for r in 0..before.len() {
-        let i = lookup(at, before[r].pid)
-        if i != NONE { rank[i.to_u64()] = r.to_u32() }
-    }
+    let rank = ranks(procs, at, before)
     let names: Vec<str> = []
     if sort == .Name { for i in 0..n { names.push(std.text.lower(procs[i].name)) } }
     let keys: Vec<Key> = Vec.with_capacity(n)
     let by_flow = flow_of(sort)
-    for i in 0..n { keys.push(Key { rank: rank[i], cpu: cpu[i], mem: mem[i], rate: if by_flow is .Some(k) { flow[i][k] } else { 0.0 }, pid: procs[i].pid, ix: i.to_u32() }) }
+    for i in 0..n {
+        let amount: f64 = if by_flow is .Some(k) { flow[i][k].to_f64() }
+            else if sort == .Memory { if compares { grew[i].to_f64() } else { mem[i].to_f64() } }
+            else if sort == .Name { 0.0 }
+            else if compares { spent[i].to_f64() } else { cpu[i].to_f64() }
+        keys.push(Key { rank: rank[i], amount, cpu: cpu[i], pid: procs[i].pid, ix: i.to_u32() })
+    }
     keys.sort_unstable_by { a, b =>
         let first = a.rank.cmp(b.rank)
         if first != .Equal {
             first
         } else {
-            let by = match sort {
-                .Cpu => if a.cpu > b.cpu { Ordering.Less } else if a.cpu < b.cpu { Ordering.Greater } else { Ordering.Equal },
-                .Memory => b.mem.cmp(a.mem),
-                .Name => std.text.cmp(names[a.ix.to_u64()], names[b.ix.to_u64()]),
-                _ => if a.rate > b.rate { Ordering.Less } else if a.rate < b.rate { Ordering.Greater } else if a.cpu > b.cpu { Ordering.Less } else if a.cpu < b.cpu { Ordering.Greater } else { Ordering.Equal },
-            }
+            let by = if sort == .Name { std.text.cmp(names[a.ix.to_u64()], names[b.ix.to_u64()]) }
+                else if a.amount > b.amount { Ordering.Less } else if a.amount < b.amount { Ordering.Greater }
+                else if by_flow is .None { Ordering.Equal }
+                else if a.cpu > b.cpu { Ordering.Less } else if a.cpu < b.cpu { Ordering.Greater } else { Ordering.Equal }
             if by != .Equal { by } else if a.pid != b.pid { a.pid.cmp(b.pid) } else { a.ix.cmp(b.ix) }
         }
     }
@@ -259,6 +333,8 @@ pub fn build(procs: [Proc], shape: Shape, sort: Sort, open: std.Set<u32>, query:
         rows.push(Row {
             ix: top.0, pid, depth, kids: kids[i], below: below[i], open: shown,
             cpu: cpu[i], mem: mem[i], flow: flow[i], faint: searching && !hit[i],
+            port: port_shown(procs[i], needle), awake: procs[i].flags & AWAKE != 0 || (!shown && awake[i]),
+            fresh: i < grown.len() && grown[i].fresh, new_below: !shown && below[i] > 0 && fresh[i], spent: spent[i], grew: grew[i], compares,
         })
     }
     rows

@@ -4,9 +4,13 @@ namespace nabz
 priv const BG: u32 = 0x0b0809
 priv const BONE: u32 = 0xf4eae4
 priv const FRESH: u32 = 0xd8152d
+/// The same red for a word, which has less ink than liquid.
+priv const FRESH_WORD: u32 = 0xff5a62
 priv const SOLID: u32 = 0x1a1416
 priv const LIFTED: u32 = 0x2a2123
 priv const CHOSEN: u32 = 0x513339
+/// Under a graph.
+priv const GRAPH: u32 = 0x141011
 /// Room for the window buttons of macOS, next to the name.
 priv const BUTTONS_W: f32 = 98.0
 pub const ROW_H: f32 = 28.0
@@ -20,6 +24,13 @@ priv const END_W: f32 = 34.0
 priv const FLOW_W: f32 = 76.0
 /// The scroll thumb sits just outside the rows.
 priv const THUMB_W: f32 = 10.0
+priv const WORDMARK_W: f32 = 100.0
+/// "1 s", "2 s", "5 s" and "Pause".
+priv const PACES_W: f32 = 176.0
+/// Between the words of neighbouring answers in Settings.
+priv const WORD_GAP: f32 = 20.0
+/// Every setting's row.
+priv const SETTING_H: f32 = 58.0
 
 priv fn ink(rgb: u32, alpha: f32) -> ui.Color { ui.Color.from_rgb(rgb, alpha) }
 
@@ -61,16 +72,20 @@ priv fn fit(mut v: ui.View<Msg>, s: str, w: f32, f: ui.Font, middle: bool = fals
     ""
 }
 
-/// 1059 as "1,059".
-priv fn grouped(n: u64) -> str {
-    let s = "$n"
-    let out = ""
-    let len = s.len()
-    for i in 0..len {
-        if i > 0 && (len - i) % 3 == 0 { out.push(",") }
-        out.push(s[i..i + 1])
+/// Breaks `s` at its spaces into at most `most` lines `w` points wide. The last one takes what is
+/// left and is cut with "…".
+priv fn wrap(mut v: ui.View<Msg>, s: str, w: f32, f: ui.Font, most: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    let line = ""
+    for next in s.split(" ") {
+        let longer = if line == "" { next.clone() } else { "$line $next" }
+        if line != "" && lines.len() + 1 < most && v.measure_text(longer, f) > w {
+            lines.push(fit(mut v, line, w, f))
+            line = next.clone()
+        } else { line = longer }
     }
-    out
+    if line != "" { lines.push(fit(mut v, line, w, f)) }
+    lines
 }
 
 priv fn whole(x: f32) -> str { "${fixed((x * 100.0).to_f64(), 0)}%" }
@@ -189,15 +204,16 @@ pub fn draw(a: App, mut v: ui.View<Msg>) {
     let p = plan(a)
     keys(a, mut v)
     v.row("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ink(BG, 1.0)) }) }) { mut v =>
+        let meant = setting_help(a, mut v)
         v.col("left", ui.Box { w: .Fixed(p.w + PAD + THUMB_W), h: .Fill, pad: ui.Insets { left: PAD } }) { mut v =>
             header(a, mut v, p.w)
             cores(a, mut v, p)
             v.spacer("g0", .Fill, .Fixed(12.0))
-            toolbar(a, mut v, p.w)
+            let help = toolbar(a, mut v, p.w)
             v.spacer("g1", .Fill, .Fixed(8.0))
             columns(a, mut v, p.w)
             let hint = list(a, mut v, p)
-            footer(a, mut v, p.w, hint)
+            footer(a, mut v, p.w, hint, if help == "" { meant } else { help })
         }
         panel(a, mut v)
     }
@@ -230,13 +246,14 @@ priv fn vim_keys(mut v: ui.View<Msg>) {
     for c in VIM_KEYS.chars() {
         v.key(.Char { ch: c }, ui.Mods {}, .Vim(c))
         // Shifted characters are matched however the system spells them.
-        if c == 'G' || c == 'E' || c == '?' { v.key(.Char { ch: c }, ui.Mods { shift: true }, .Vim(c)); v.key(.Char { ch: match c { 'G' => 'g', 'E' => 'e', _ => '/' } }, ui.Mods { shift: true }, .Vim(c)) }
+        if c == 'G' || c == 'E' || c == '?' || c == 'H' || c == 'L' || c == ':' { v.key(.Char { ch: c }, ui.Mods { shift: true }, .Vim(c)); v.key(.Char { ch: match c { 'G' => 'g', 'E' => 'e', 'H' => 'h', 'L' => 'l', ':' => ';', _ => '/' } }, ui.Mods { shift: true }, .Vim(c)) }
     }
     v.key(.Char { ch: 'd' }, ui.Mods { ctrl: true }, .Page(0.5))
     v.key(.Char { ch: 'u' }, ui.Mods { ctrl: true }, .Page(-0.5))
 }
 
-/// Plain words. The one in use is bright and underlined by `tabs`.
+/// Plain words. The one in use is bright and underlined by `tabs`, which underlines nothing when
+/// `on` is past the last.
 priv fn tab(mut v: ui.View<Msg>, on: bool) -> ui.StyleId {
     v.style(ui.Style {
         font: ui.Font.aligned(12.0, ui.FACE_SEMIBOLD, .Center), text_trim: .Cap, radius: 6.0, pad: ui.Insets.xy(2.0, 4.0)
@@ -244,18 +261,34 @@ priv fn tab(mut v: ui.View<Msg>, on: bool) -> ui.StyleId {
     })
 }
 
-priv fn tabs(mut v: ui.View<Msg>, key: str, choices: [(str, f32, Msg)], on: u64) {
+/// `side` is how far inside its choice the underline starts and ends.
+priv fn tabs(mut v: ui.View<Msg>, key: str, choices: [(str, f32, Msg)], on: u64, side: f32 = 9.0) {
     let w: f32 = 0.0
     for c in choices { w += c.1 }
     v.row(key, ui.Box { w: .Fixed(w), h: .Fixed(28.0), align: .Center }) { mut v =>
         // Painted first: a group only paints before its children.
-        let x: f32 = 0.0
-        for i in 0..on { x += choices[i].1 }
-        fill(mut v, x + 9.0, 25.0, choices[on].1 - 18.0, 1.5, ink(0xe11b33, 1.0), 0.7)
+        if on < choices.len() {
+            let x: f32 = 0.0
+            for i in 0..on { x += choices[i].1 }
+            fill(mut v, x + side, 25.0, choices[on].1 - 2.0 * side, 1.5, ink(0xe11b33, 1.0), 0.7)
+        }
         for i in 0..choices.len() {
             v.button_box("t$i", choices[i].0, .Fixed(choices[i].1), .Fixed(24.0), tab(mut v, i == on), choices[i].2.clone())
         }
     }
+}
+
+/// The width a word needs to be clicked.
+priv fn word_w(mut v: ui.View<Msg>, words: str) -> f32 { v.measure_text(words, ui.Font.sized(12.0, ui.FACE_SEMIBOLD)) + 12.0 }
+
+/// A quiet word that can be clicked.
+priv fn word(mut v: ui.View<Msg>, key: str, words: str, move msg: Msg, h: f32 = 22.0, alpha: f32 = 0.86) {
+    let w = word_w(mut v, words)
+    let s = v.style(ui.Style {
+        font: ui.Font.aligned(12.0, ui.FACE_SEMIBOLD, .Center), text_trim: .Cap, radius: 5.0, pad: ui.Insets.xy(2.0, 4.0)
+        color: .Some(ink(BONE, alpha)), bg: .Some(ui.Color.clear()), hover_bg: .Some(ink(LIFTED, 1.0))
+    })
+    v.button_box(key, words, .Fixed(w), .Fixed(h), s, move msg)
 }
 
 priv fn drop_mark(at: ui.Rect, level: f32, time: f32) -> ui.PaintRect {
@@ -280,15 +313,49 @@ priv fn flat_drop(mut v: ui.View<Msg>, x: f32, y: f32, size: f32, level: f32) {
 
 priv fn header(a: App, mut v: ui.View<Msg>, w: f32) {
     v.row("header", ui.Box { w: .Fixed(w), h: .Fixed(TOP_H), align: .Center, gap: 8.0, pad: ui.Insets { left: BUTTONS_W - PAD } }) { mut v =>
-        v.stack("wordmark", ui.Box { w: .Fixed(120.0), h: .Fixed(40.0) }) { mut v =>
+        v.stack("wordmark", ui.Box { w: .Fixed(WORDMARK_W), h: .Fixed(40.0) }) { mut v =>
             if a.liquid { let _ = v.paint_rect(drop_mark(ui.Rect.new(-2.0, 7.0, 24.0, 26.0), -1.0, 0.0)) }
             else { flat_drop(mut v, 0.0, 9.0, 22.0, -1.0) }
-            let _ = v.paint_text("Nabz", ui.PaintText { at: ui.Rect.new(26.0, 4.0, 94.0, 36.0), color: ink(BONE, 1.0), font: ui.Font.sized(27.0, SERIF) })
+            let _ = v.paint_text("Nabz", ui.PaintText { at: ui.Rect.new(26.0, 4.0, WORDMARK_W - 26.0, 36.0), color: ink(BONE, 1.0), font: ui.Font.sized(27.0, SERIF) })
         }
+        if a.marked { since(a, mut v, w - (BUTTONS_W - PAD) - WORDMARK_W - PACES_W - 16.0) }
         v.space()
-        // The pace that runs, or Paused: always exactly one.
-        let paces: [(str, f32, Msg)] = [("1 s", 38.0, .Pace(0)), ("2 s", 38.0, .Pace(1)), ("5 s", 38.0, .Pace(2)), (if a.paused { "Paused" } else { "Pause" }, 62.0, .Pause)]
-        tabs(mut v, "pace", paces, if a.paused { 3 } else { a.pace })
+        if a.rewound { looking_back(a, mut v) } else {
+            // The pace that runs, or Paused: always exactly one.
+            let paces: [(str, f32, Msg)] = [("1 s", 38.0, .Pace(0)), ("2 s", 38.0, .Pace(1)), ("5 s", 38.0, .Pace(2)), (if a.paused { "Paused" } else { "Pause" }, 62.0, .Pause)]
+            tabs(mut v, "pace", paces, if a.paused { 3 } else { a.pace })
+        }
+    }
+}
+
+/// What happened since the mark: one line, or two where one is too long.
+priv fn since(a: App, mut v: ui.View<Msg>, room: f32) {
+    let words = a.since_words()
+    let f = ui.Font.sized(12.0, ui.FACE_MEDIUM)
+    if v.measure_text(words, f) <= room {
+        v.text("since", words, style(mut v, 12.0, ui.FACE_MEDIUM, 0.86))
+        return
+    }
+    let parts = words.split(": ")
+    v.col("since2", ui.Box { w: .Fixed(room), gap: 2.0 }) { mut v =>
+        v.text("when", parts[0].clone(), style(mut v, 11.0, ui.FACE_MEDIUM, 0.6))
+        v.text("what", fit(mut v, parts[parts.len() - 1], room, f), style(mut v, 12.0, ui.FACE_MEDIUM, 0.86))
+    }
+}
+
+/// In place of the pace: the moment shown, and the way back to now.
+priv fn looking_back(a: App, mut v: ui.View<Msg>) {
+    let words = a.rewind_words()
+    // A width of its own, with room to spare: the row would cut the large face short.
+    let wide = v.measure_text(words, ui.Font.sized(19.0, SERIF)) + 6.0
+    v.row("past", ui.Box { w: .Fixed(wide + 14.0 + 56.0), h: .Fixed(TOP_H), align: .Center, gap: 14.0, pad: ui.Insets { top: 4.0 } }) { mut v =>
+        // One line, level with the name and well clear of the headings under it.
+        v.stack("then", ui.Box { w: .Fixed(wide), h: .Fixed(28.0) }) { mut v =>
+            v.describe_label("Looking back at $words")
+            put(mut v, words, 0.0, 1.0, wide, 19.0, SERIF, 1.0, .Right)
+        }
+        button(mut v, "live", "Live", 56.0, true, .Live)
+        v.describe_label("Back to live")
     }
 }
 
@@ -296,7 +363,8 @@ priv fn header(a: App, mut v: ui.View<Msg>, w: f32) {
 
 priv fn frac(x: f32) -> f32 { x - std.f32.floor(x) }
 
-priv fn vessel_mark(x: Vessel, i: u64, w: f32, h: f32, time: f32) -> ui.PaintRect {
+/// `amp` points and `turns` waves gone by are the tremble of many wake-ups.
+priv fn vessel_mark(x: Vessel, i: u64, w: f32, h: f32, time: f32, amp: f32, turns: f32) -> ui.PaintRect {
     let t = time - std.f32.floor(time / 8.0) * 8.0
     let level = std.num.clamp(x.level, 0.0, 1.0)
     // The surface tilts while the level moves and keeps a small shape of its own at rest.
@@ -305,8 +373,8 @@ priv fn vessel_mark(x: Vessel, i: u64, w: f32, h: f32, time: f32) -> ui.PaintRec
     let bits = (i % 32) + (if level > 0.85 { 32 } else { 0 })
     ui.PaintRect {
         at: ui.Rect.new(0.0, 0.0, w, h), material: VESSEL, radius: x.contact, border_w: 1.0 + t
-        fill: ui.Color { r: level, g: slosh + 1.2 * frac(seed * 0.37) - 0.6, b: 1.4 * frac(seed * 0.61) - 0.7, a: 1.0 }
-        border_color: ui.Color { r: 0.8 * frac(seed * 0.83) - 0.4, g: x.stir, b: bits.to_f32(), a: 1.0 }
+        fill: ui.Color { r: level, g: slosh + 1.2 * frac(seed * 0.37) - 0.6, b: turns, a: 1.0 }
+        border_color: ui.Color { r: amp, g: x.stir, b: bits.to_f32(), a: 1.0 }
     }
 }
 
@@ -325,7 +393,7 @@ priv fn vessel(a: App, mut v: ui.View<Msg>, i: u64, w: f32, h: f32) {
         v.describe_label("Core ${i + 1}, ${whole(level)}")
         if a.liquid {
             if level > 0.6 { let _ = v.paint_rect(halo_mark(w, h, (level - 0.6) * 1.7)) }
-            let _ = v.paint_rect(vessel_mark(x, i, w, h, a.time))
+            let _ = v.paint_rect(vessel_mark(x, i, w, h, a.time, a.tremble(i), a.shake.freq * a.shake.age))
         } else {
             fill(mut v, 0.0, 0.0, w, h, ink(SOLID, 1.0), 8.0)
             let tall = std.f32.round(level * (h - 2.0))
@@ -341,11 +409,11 @@ priv fn vessel(a: App, mut v: ui.View<Msg>, i: u64, w: f32, h: f32) {
         let _ = v.paint_text("${i + 1}", ui.PaintText { at: ui.Rect.new(0.0, h - 15.0, w, 15.0), color: ink(0x000000, 0.6), font: ui.Font.aligned(9.5, ui.FACE_SEMIBOLD, .Center) })
         put(mut v, "${i + 1}", 0.0, h - 16.0, w, 9.5, ui.FACE_SEMIBOLD, 0.62, .Center)
     }
-    // A handler belongs to the node closed just before it.
-    if a.liquid {
+    // A handler belongs to the node closed just before it. The past does not slosh.
+    if a.liquid && !a.rewound {
         v.on_input() { move e =>
             match e.kind {
-                .Move => .Send(.Stir { ix: i, x: (e.x - e.rect.x) / w })
+                .Move => .Send(.Stir { ix: i, x: e.x / w })
                 _ => .Pass
             }
         }
@@ -407,27 +475,38 @@ priv fn cores(a: App, mut v: ui.View<Msg>, p: Plan) {
 
 // ---- Process list ----
 
-priv fn toolbar(a: App, mut v: ui.View<Msg>, w: f32) {
+/// A search for a port lists by port, so no shape and no column is the order.
+priv fn by_port(a: App) -> bool { std.text.starts_with(std.text.trim(a.query), ":") }
+
+/// Returns what the control under the pointer is for, where its word does not say.
+priv fn toolbar(a: App, mut v: ui.View<Msg>, w: f32) -> str {
+    let help = ""
     v.row("tools", ui.Box { w: .Fixed(w), h: .Fixed(BAR_H), align: .Center, gap: 8.0 }) { mut v =>
         let search = v.style(ui.Style {
             font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(ink(BONE, if a.query == "" { 0.62 } else { 1.0 }))
             bg: .Some(ink(SOLID, 1.0)), border_w: 1.0, border: .Some(ink(if a.query == "" { SOLID } else { 0x98515a }, 1.0))
             radius: 8.0, pad: ui.Insets.xy(11.0, 6.0), caret_ink: .Some(ink(0xff988a, 1.0))
         })
-        let box = std.num.clamp(w - 424.0, 130.0, 300.0)
-        v.field("query", if box < 190.0 { "Search" } else { "Search name, type or PID" }, a.query, ui.FieldSpec { w: .Fixed(box), h: .Fixed(32.0), style: search }) { move text => .Search(move text) }
+        // Beside it: the shapes, Mark and Expand all.
+        let box = std.num.clamp(w - 374.0, 130.0, 300.0)
+        v.field("query", if box < 205.0 { "Search" } else { "Search name, :port or PID" }, a.query, ui.FieldSpec { w: .Fixed(box), h: .Fixed(32.0), style: search }) { move text => .Search(move text) }
         // The field would otherwise keep the arrows.
         v.on_key(ui.KeyIn.Up, ui.Mods {}, .Step(-1))
         v.on_key(ui.KeyIn.Down, ui.Mods {}, .Step(1))
         v.on_key(ui.KeyIn.Enter, ui.Mods {}, .LeaveSearch)
+        v.on_key(ui.KeyIn.Escape, ui.Mods {}, .SearchEsc)
         let shapes: [(str, f32, Msg)] = [("By owner", 78.0, .Shape(.Owner)), ("By launch", 82.0, .Shape(.Launch)), ("Flat", 46.0, .Shape(.Flat))]
-        tabs(mut v, "shape", shapes, match a.shape { .Owner => 0, .Launch => 1, .Flat => 2 })
+        tabs(mut v, "shape", shapes, if by_port(a) { shapes.len } else { match a.shape { .Owner => 0, .Launch => 1, .Flat => 2 } })
         v.space()
+        let mark: [(str, f32, Msg)] = [("Mark", 48.0, .Mark)]
+        tabs(mut v, "mark", mark, if a.marked { 0 } else { 1 })
+        if v.is_hovered(v.scope_id().child("mark").child("t0")) { help = "Compare with this moment" }
         if a.shape != .Flat {
             let any = a.any_open()
             v.button_box("expand", if any { "Collapse all" } else { "Expand all" }, .Fixed(88.0), .Fixed(24.0), tab(mut v, false), .OpenAll(!any))
         }
     }
+    help
 }
 
 priv fn column(mut v: ui.View<Msg>, key: str, title: str, w: f32, on: bool, down: bool, align: ui.TextAlign, sort: Sort) {
@@ -464,10 +543,13 @@ priv fn columns(a: App, mut v: ui.View<Msg>, w: f32) {
             let g = grid(a.lens, w)
             // "CPU power" and its arrow need more than the numbers below do.
             let wide: f32 = if a.lens == .Battery { 24.0 } else { 0.0 }
-            column(mut v, "name", "Process", g.flow - wide, a.sort == .Name, false, .Left, .Name)
-            for x in extra(a.lens) { let (title, sort) = x; column(mut v, title, title, FLOW_W + wide, a.sort == sort, true, .Right, sort) }
-            column(mut v, "cpu", "CPU", CPU_W, a.sort == .Cpu, true, .Right, .Cpu)
-            column(mut v, "mem", "Memory", MEM_W, a.sort == .Memory, true, .Right, .Memory)
+            // So does "CPU time". The name's column gives it the room.
+            let time: f32 = if a.compares() { 24.0 } else { 0.0 }
+            let sorted = !by_port(a)
+            column(mut v, "name", "Process", g.flow - wide - time, sorted && a.sort == .Name, false, .Left, .Name)
+            for x in extra(a.lens) { let (title, sort) = x; column(mut v, title, title, FLOW_W + wide, sorted && a.sort == sort, true, .Right, sort) }
+            column(mut v, "cpu", if a.compares() { "CPU time" } else { "CPU" }, CPU_W + time, sorted && a.sort == .Cpu, true, .Right, .Cpu)
+            column(mut v, "mem", if a.compares() { "Memory ±" } else { "Memory" }, MEM_W, sorted && a.sort == .Memory, true, .Right, .Memory)
         }
         v.rect("rule", ui.Box { w: .Fixed(w), h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(ink(LIFTED, 1.0)) }) })
     }
@@ -476,7 +558,8 @@ priv fn columns(a: App, mut v: ui.View<Msg>, w: f32) {
 /// The footer's words for the row under the pointer.
 priv fn about(a: App, r: Row) -> str {
     let pr: view Proc = a.snap.procs[r.ix.to_u64()]
-    let out = "${pr.name}  ·  PID ${pr.pid}"
+    let out = "${full_name(pr)}  ·  PID ${pr.pid}"
+    if r.ended { out.push("  ·  has ended since") }
     if r.kids > 0 { out.push("  ·  double-click to ${if r.open { "close" } else { "open" }} ${r.below} below") }
     if pr.flags & ZOMBIE != 0 { out.push("  ·  has exited") }
     out
@@ -507,6 +590,102 @@ priv fn guides(rows: [Row], first: u64, end: u64) -> Vec<u32> {
     out
 }
 
+/// What a row says after its name, as widths, 0 for nothing. A port and its "+2" are one.
+@derive(Copy) pub struct Tail {
+    pub kind: f32 = 0.0
+    pub below: f32 = 0.0
+    pub port: f32 = 0.0
+    pub awake: f32 = 0.0
+    pub state: f32 = 0.0
+}
+
+priv fn gapped(w: f32) -> f32 { if w > 0.0 { w + 8.0 } else { 0.0 } }
+
+priv fn Tail.width(t: Tail) -> f32 { gapped(t.kind) + gapped(t.below) + gapped(t.port) + gapped(t.awake) + gapped(t.state) }
+
+/// What stays when `room` also has to hold a name `name` wide: "awake" goes first, then the port,
+/// then the folder or kind, and only then is the name shortened. A port search keeps the port.
+/// "+6", "new" and "ended" stay.
+pub fn Tail.within(t: Tail, room: f32, name: f32, keep_port: bool) -> Tail {
+    let out = t
+    if room - out.width() < name { out.awake = 0.0 }
+    if !keep_port && room - out.width() < name { out.port = 0.0 }
+    if room - out.width() < name { out.kind = 0.0 }
+    out
+}
+
+priv fn port_font(size: f32) -> ui.Font { ui.Font { size_pt: size, face: ui.FACE_REGULAR, tabular_digits: true } }
+
+priv fn put_port(mut v: ui.View<Msg>, s: str, x: f32, w: f32, alpha: f32) {
+    let _ = v.paint_text(s, ui.PaintText { at: ui.Rect.new(x, 6.0, w + 4.0, 17.5), color: ink(BONE, alpha), font: port_font(11.5) })
+}
+
+/// The name and the words after it, in `room` points from `x`. Under a question only what tells
+/// which process it is stays. Returns where the words end.
+priv fn row_words(mut v: ui.View<Msg>, a: App, r: Row, pr: Proc, x: f32, room: f32, dim: f32, asking: bool) -> f32 {
+    let app = pr.flags & APP != 0
+    let face = if app { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }
+    let font = ui.Font.sized(13.0, face)
+    let small = ui.Font.sized(10.5, ui.FACE_MEDIUM)
+    let kind = if pr.label != "" { pr.label.clone() } else { role_name(pr.role) }
+    let kind_font = ui.Font.sized(12.5, ui.FACE_REGULAR)
+    let below = if r.open || r.below == 0 { "" } else { "+${r.below}" }
+    let port = if r.port == 0 || asking { "" } else { ":${r.port}" }
+    let ports = if port == "" || pr.port_count < 2 { "" } else { "+${pr.port_count - 1}" }
+    let awake = if r.awake && !asking { "awake" } else { "" }
+    let state = if asking { "" } else if r.ended { "ended" } else if r.fresh || r.new_below { "new" } else { "" }
+    let port_w = if port == "" { 0.0 } else { v.measure_text(port, port_font(11.5)) }
+    let ports_w = if ports == "" { 0.0 } else { v.measure_text(ports, port_font(11.5)) }
+    let all = Tail {
+        kind: if kind == "" { 0.0 } else { std.num.min(v.measure_text(kind, kind_font), 160.0) }
+        below: if below == "" { 0.0 } else { v.measure_text(below, ui.Font.sized(11.5, ui.FACE_REGULAR)) }
+        port: port_w + (if ports_w > 0.0 { ports_w + 4.0 } else { 0.0 })
+        awake: if awake == "" { 0.0 } else { v.measure_text(awake, small) }
+        state: if state == "" { 0.0 } else { v.measure_text(state, small) }
+    }
+    let tail = all.within(room, v.measure_text(pr.name, font), by_port(a))
+    let name = fit(mut v, pr.name, room - tail.width(), font, true)
+    let used = v.measure_text(name, font)
+    put(mut v, name, x, 5.0, used + 4.0, 13.0, face, (if r.ended { 0.45 } else { 0.92 }) * dim)
+    let at = x + used + 8.0
+    // On the chosen row the quiet words would sink into its colour.
+    let lit = dim * (if a.picked == .Some(r.pid) { 1.15 } else { 1.0 })
+    if tail.kind > 0.0 {
+        put(mut v, fit(mut v, kind, tail.kind + 0.5, kind_font), at, 5.3, tail.kind + 4.0, 12.5, ui.FACE_REGULAR, 0.52 * lit)
+        at += tail.kind + 8.0
+    }
+    if tail.below > 0.0 {
+        put(mut v, below, at, 6.0, tail.below + 4.0, 11.5, ui.FACE_REGULAR, 0.42 * lit)
+        at += tail.below + 8.0
+    }
+    if tail.port > 0.0 {
+        put_port(mut v, port, at, port_w, 0.62 * lit)
+        if ports_w > 0.0 { put_port(mut v, ports, at + port_w + 4.0, ports_w, 0.62 * lit) }
+        at += tail.port + 8.0
+    }
+    if tail.awake > 0.0 {
+        put(mut v, awake, at, 6.7, tail.awake + 4.0, 10.5, ui.FACE_MEDIUM, 0.72 * lit)
+        at += tail.awake + 8.0
+    }
+    if tail.state > 0.0 {
+        // Something new inside a closed row is quieter than the row itself being new.
+        let color = if r.ended { ink(BONE, 0.40 * lit) } else { ink(FRESH_WORD, (if r.fresh { 0.85 } else { 0.55 }) * lit) }
+        let _ = v.paint_text(state, ui.PaintText { at: ui.Rect.new(at, 6.7, tail.state + 4.0, 16.5), color, font: small })
+        at += tail.state + 8.0
+    }
+    at
+}
+
+/// The row as VoiceOver says it.
+priv fn row_label(pr: Proc, r: Row, cpu: str, mem: str) -> str {
+    let out = "${full_name(pr)}, ${role_name(pr.role)}"
+    if r.port != 0 { out.push(" listens on port ${r.port}${if pr.port_count > 1 { " and ${pr.port_count - 1} more" } else { "" }},") }
+    if r.awake { out.push(" keeps this Mac awake,") }
+    if r.ended { out.push(" ended,") } else if r.fresh { out.push(" new,") } else if r.new_below { out.push(" something new below,") }
+    out.push(if r.compares { " CPU time since the mark $cpu, memory change $mem, PID ${pr.pid}" } else { " CPU $cpu, memory $mem, PID ${pr.pid}" })
+    out
+}
+
 priv fn row(a: App, mut v: ui.View<Msg>, i: u64, w: f32, most: f64, lines: u32, mut hint: str) {
     let r = a.rows[i]
     if r.ix.to_u64() >= a.snap.procs.len() { return }
@@ -521,8 +700,6 @@ priv fn row(a: App, mut v: ui.View<Msg>, i: u64, w: f32, most: f64, lines: u32, 
     let g = grid(a.lens, w)
     let cpu_x = g.cpu
     let flow_x = g.flow
-    let extras = g.extras
-    let first_flow = match a.lens { .Disk => READ, .Network => DOWN, _ => POWER }
     let pid = r.pid
     let s = v.style(ui.Style {
         radius: 6.0, bg: .Some(if picked || asks { ink(CHOSEN, 1.0) } else { ui.Color.clear() })
@@ -532,9 +709,9 @@ priv fn row(a: App, mut v: ui.View<Msg>, i: u64, w: f32, most: f64, lines: u32, 
     v.stack_ix(pid.to_u64(), ui.Box { w: .Fixed(w), h: .Fixed(ROW_H), style: s }) { mut v =>
         v.on_click(.Pick(pid))
         let unmeasured = pr.flags & MEASURED == 0 && r.kids == 0
-        let cpu = if unmeasured { "–" } else { percent_text(r.cpu) }
-        let mem = if unmeasured { "–" } else { size_text(r.mem) }
-        v.describe_label("${pr.name}, ${role_name(pr.role)} CPU $cpu, memory $mem, PID $pid")
+        let cpu = if unmeasured { "–" } else if r.compares { spent_text(r.spent) } else { percent_text(r.cpu) }
+        let mem = if unmeasured { "–" } else if r.compares { delta_text(r.grew) } else { size_text(r.mem) }
+        v.describe_label(row_label(pr, r, cpu, mem))
         if v.hover_within(v.scope_id()) { over = true }
         // One thin guide under each ancestor's chevron, ending in an elbow at its last child.
         if deep > 0 {
@@ -548,57 +725,45 @@ priv fn row(a: App, mut v: ui.View<Msg>, i: u64, w: f32, most: f64, lines: u32, 
             }
         }
         if r.kids > 0 { put(mut v, if r.open { "▾" } else { "▸" }, indent, 5.0, 16.0, 12.0, ui.FACE_SEMIBOLD, 0.7 * dim, .Center) }
-        let app = pr.flags & APP != 0
-        let face = if app { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }
-        let font = ui.Font.sized(13.0, face)
-        let small = ui.Font.sized(10.5, ui.FACE_MEDIUM)
         let x = indent + 20.0
-        let role = role_name(pr.role)
-        let chip = if role == "" { 0.0 } else { v.measure_text(role, small) + 12.0 }
-        let more = if r.open || r.below == 0 { "" } else { "+${r.below}" }
-        let more_w = if more == "" { 0.0 } else { v.measure_text(more, small) + 8.0 }
-        let room = flow_x - x - 10.0 - (if chip > 0.0 { chip + 8.0 } else { 0.0 }) - more_w
-        let name = fit(mut v, pr.name, room, font, true)
-        let used = v.measure_text(name, font)
-        put(mut v, name, x, 5.0, used + 4.0, 13.0, face, (if app { 1.0 } else { 0.88 }) * dim)
-        let after = x + used + 8.0
-        if chip > 0.0 {
-            fill(mut v, after, 6.0, chip, 16.0, ink(BONE, 0.075 * dim), 5.0)
-            put(mut v, role, after, 6.5, chip, 10.5, ui.FACE_MEDIUM, 0.66 * dim, .Center)
-            after += chip + 8.0
-        }
-        if more != "" { put(mut v, more, after, 6.5, more_w, 10.5, ui.FACE_MEDIUM, 0.45 * dim) }
+        let after = row_words(mut v, a, r, pr, x, flow_x - x - 10.0, dim, stage != .Idle)
         if stage != .Idle {
+            let app = pr.flags & APP != 0
             let words = match stage { .Ask => ask_words(app, pr.name, r.below), .Failed => "macOS did not allow it.", _ => "Closing…" }
             let edge = w - (if stage == .Ask { 143.0 } else if stage == .Failed { 79.0 } else { 14.0 })
             let f = ui.Font.sized(12.0, ui.FACE_MEDIUM)
             put(mut v, fit(mut v, words, edge - after - 12.0, f), 0.0, 5.5, edge, 12.0, ui.FACE_MEDIUM, 0.8, .Right)
         } else {
-        // The line goes under the number the list is sorted by.
-        let edge = match a.sort {
-            .Name | .Cpu => cpu_x + CPU_W, .Memory => cpu_x + CPU_W + MEM_W
-            .Read | .Down | .Power => flow_x + FLOW_W, .Write | .Up => flow_x + 2.0 * FLOW_W
+            // The line goes under the number the list is sorted by.
+            let edge = match a.sort {
+                .Name | .Cpu => cpu_x + CPU_W, .Memory => cpu_x + CPU_W + MEM_W
+                .Read | .Down | .Power => flow_x + FLOW_W, .Write | .Up => flow_x + 2.0 * FLOW_W
+            }
+            let share = std.num.clamp((r.amount(a.sort) / most).to_f32(), 0.0, 1.0)
+            let bar = (CPU_W - 8.0) * share
+            // A sliver would read as a text cursor.
+            if bar >= 5.0 && !by_port(a) && !(unmeasured && (a.sort == .Cpu || a.sort == .Memory || a.sort == .Name)) {
+                let left = edge - 2.0 - bar
+                // Under the number, as in Leech's file list: a bar behind it would cut short ones in half.
+                fill(mut v, left, 24.0, bar, 2.0, ink(0xf0223c, 0.85 * dim * (if r.ended { 0.5 } else { 1.0 })), 1.0)
+            }
+            let faded = dim * (if r.ended { 0.5 } else { 1.0 })
+            for k in 0..g.extras {
+                let flow_ix = match a.lens { .Disk => READ, .Network => DOWN, _ => POWER } + k
+                let amount = r.flow[flow_ix]
+                let quiet = amount < (if flow_ix == POWER { 0.0005 } else { 500.0 })
+                put_number(mut v, flow_text(flow_ix, amount), flow_x + k.to_f32() * FLOW_W, FLOW_W - 6.0, (if quiet { 0.40 } else { 0.96 }) * faded)
+            }
+            let still = if r.compares { r.spent < 0.05 } else { r.cpu < 0.05 }
+            put_number(mut v, cpu, cpu_x, CPU_W - 6.0, (if still { 0.45 } else { 0.96 }) * faded)
+            // Since the mark, less memory than before is the quieter news.
+            let weight: f32 = if !r.compares { 0.8 } else if mem == "–" { 0.45 } else if r.grew < 0 { 0.55 } else { 0.96 }
+            put_number(mut v, mem, cpu_x + CPU_W, MEM_W - 6.0, weight * faded)
         }
-        let share = std.num.clamp((r.amount(a.sort) / most).to_f32(), 0.0, 1.0)
-        let bar = (CPU_W - 8.0) * share
-        // A sliver would read as a text cursor.
-        if bar >= 5.0 && !(unmeasured && (a.sort == .Cpu || a.sort == .Memory || a.sort == .Name)) {
-            let left = edge - 2.0 - bar
-            // Under the number, as in Leech's file list: a bar behind it would cut short ones in half.
-            fill(mut v, left, 24.0, bar, 2.0, ink(0xf0223c, 0.85 * dim), 1.0)
-        }
-        for k in 0..extras {
-            let flow_ix = first_flow + k
-            let amount = r.flow[flow_ix]
-            let words = flow_text(flow_ix, amount)
-            let quiet = amount < (if flow_ix == POWER { 0.0005 } else { 500.0 })
-            put_number(mut v, words, flow_x + k.to_f32() * FLOW_W, FLOW_W - 6.0, (if quiet { 0.40 } else { 0.96 }) * dim)
-        }
-        put_number(mut v, cpu, cpu_x, CPU_W - 6.0, (if r.cpu < 0.05 { 0.45 } else { 0.96 }) * dim)
-        put_number(mut v, mem, cpu_x + CPU_W, MEM_W - 6.0, 0.8 * dim)
-        }
+        let app = pr.flags & APP != 0
         let verb = if app { "Quit" } else { "Stop" }
-        let ends = (over || picked) && stage == .Idle && pr.can_end == 0
+        // Nothing in the past can be ended.
+        let ends = (over || picked) && stage == .Idle && pr.can_end == 0 && !a.rewound
         if r.kids > 0 || ends || asks {
             v.row("acts", ui.Box { w: .Fixed(w), h: .Fixed(ROW_H), align: .Center, pad: ui.Insets { left: indent - 3.0, right: 5.0 } }) { mut v =>
                 if r.kids > 0 {
@@ -625,7 +790,7 @@ priv fn row(a: App, mut v: ui.View<Msg>, i: u64, w: f32, most: f64, lines: u32, 
         let chevron = indent + 20.0
         v.on_input_masked(ui.InputMask.of(.Down)) { move e =>
             match e.kind {
-                .Down { button: .Left, clicks } => if clicks == 2 && !asks && e.x - e.rect.x > chevron && e.x - e.rect.x < w - END_W { .Send(.Toggle(pid)) } else { .Pass }
+                .Down { button: .Left, clicks } => if clicks == 2 && !asks && e.x > chevron && e.x < w - END_W { .Send(.Toggle(pid)) } else { .Pass }
                 _ => .Pass
             }
         }
@@ -646,7 +811,7 @@ priv fn list(a: App, mut v: ui.View<Msg>, p: Plan) -> str {
     let first = std.num.min((off / ROW_H).to_u64(), n)
     let end = std.num.min(n, first + (tall / ROW_H).to_u64() + 2)
     // A floor keeps an idle machine from looking busy.
-    let most: f64 = match a.sort { .Cpu | .Name => 10.0, .Memory => 1.0e9, .Power => 0.1, _ => 1.0e5 }
+    let most: f64 = match a.sort { .Cpu | .Name => if a.compares() { 5.0 } else { 10.0 }, .Memory => if a.compares() { 5.0e8 } else { 1.0e9 }, .Power => 0.1, _ => 1.0e5 }
     for r in a.rows { most = std.num.max(most, r.amount(a.sort)) }
     let hint = ""
     let lines = guides(a.rows.view_of(), first, end)
@@ -688,38 +853,115 @@ priv fn list(a: App, mut v: ui.View<Msg>, p: Plan) -> str {
     hint
 }
 
-priv fn footer(a: App, mut v: ui.View<Msg>, w: f32, hint: str) {
-    let left = "${grouped(a.snap.procs.len())} processes"
-    let right = if a.pending == 'd' { "d again asks to end it" } else if a.note != "" && a.note_age < 6.0 { a.note.clone() } else if hint != "" { hint.clone() } else if a.paused { "Paused" } else if a.resting != 0 { "Resting, every ${a.resting} s" } else if a.held { "Order held while you point" } else { "" }
-    v.row("foot", ui.Box { w: .Fixed(w), h: .Fixed(FOOT_H), align: .Center, gap: 16.0 }) { mut v =>
+/// "1,073 processes", or how many of them a search found. Rows shown only for what is below them
+/// do not count.
+priv fn counts(a: App) -> str {
+    let all = grouped(a.snap.procs.len())
+    if std.text.trim(a.query) == "" { return "$all processes" }
+    let found: u64 = 0
+    for r in a.rows { if !r.faint { found += 1 } }
+    "${grouped(found)} of $all processes"
+}
+
+priv fn footer(a: App, mut v: ui.View<Msg>, w: f32, hint: str, help: str) {
+    let left = counts(a)
+    let about_desk = if v.is_hovered(v.scope_id().child("foot").child("desk")) { "Quit apps you have not used lately" } else { "" }
+    // Half a chord, what just happened and what the pointer asks about come before everything else.
+    let chord = a.chord_words()
+    let urgent = if chord != "" { chord } else if a.note != "" && a.note_age < 6.0 { a.note.clone() } else if about_desk != "" { about_desk } else { help.clone() }
+    let news = if a.news == "" || urgent != "" { "" } else { "Nabz ${a.news} is out" }
+    let right = if urgent != "" { urgent } else if hint != "" { hint.clone() } else if a.rewound { "Esc goes back to now" } else if a.marked { "Esc ends the mark" } else if a.paused { "Paused" } else if a.resting != 0 { "Resting, every ${a.resting} s" } else if a.held { "Order held while you point" } else { "" }
+    v.row("foot", ui.Box { w: .Fixed(w), h: .Fixed(FOOT_H), align: .Center, gap: 12.0 }) { mut v =>
         v.text("counts", left, style(mut v, 12.0, ui.FACE_REGULAR, 0.6))
         v.button_box("settings", "Settings", .Fixed(62.0), .Fixed(24.0), tab(mut v, a.sheet == .Settings), .Sheet(.Settings))
         v.button_box("keys", "Keys", .Fixed(38.0), .Fixed(24.0), tab(mut v, a.sheet == .Keys), .Sheet(.Keys))
+        v.button_box("desk", "Clear the desk", .Fixed(96.0), .Fixed(24.0), tab(mut v, a.sheet == .Desk), .Sheet(.Desk))
         v.space()
-        let f = ui.Font.sized(12.0, ui.FACE_MEDIUM)
-        let room = w - v.measure_text(left, ui.Font.sized(12.0, ui.FACE_REGULAR)) - 164.0
-        v.text("state", fit(mut v, right, room, f, true), style(mut v, 12.0, ui.FACE_MEDIUM, 0.86))
+        let room = w - v.measure_text(left, ui.Font.sized(12.0, ui.FACE_REGULAR)) - 256.0
+        if news != "" {
+            room -= word_w(mut v, news) + word_w(mut v, "Dismiss") + 16.0
+            word(mut v, "news", news, .OpenNews)
+            v.describe_label("$news. Opens the release page")
+            word(mut v, "dismiss", "Dismiss", .DismissNews, 22.0, 0.55)
+            v.describe_label("Dismiss the new version notice")
+        }
+        // Beside the news, a few letters of a hint would say nothing.
+        if right != "" && (news == "" || room >= 150.0) {
+            let f = ui.Font.sized(12.0, ui.FACE_MEDIUM)
+            v.text("state", fit(mut v, right, room, f, true), style(mut v, 12.0, ui.FACE_MEDIUM, 0.86))
+        }
     }
 }
 
 // ---- Panel ----
 
-/// A history, newest at the right, as liquid under a line.
-priv fn trace(a: App, mut v: ui.View<Msg>, key: str, past: [f32], w: f32, h: f32, bone: bool, label: str) {
-    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(h), style: v.style(ui.Style { bg: .Some(ink(0x141011, 1.0)), radius: 6.0, clip_children: true }) }) { mut v =>
-        v.describe_label(label)
+/// The middle of the place the reading `back` ago has on a graph of `span` places, `w` wide.
+priv fn middle(back: u64, span: u64, w: f32) -> f32 {
+    let (from, to) = place_x(back, span)
+    (from + to) * 0.5 * w
+}
+
+priv fn hairline(mut v: ui.View<Msg>, x: f32, y: f32, h: f32, alpha: f32) { fill(mut v, x - 0.5, y, 1.0, h, ink(BONE, alpha)) }
+
+/// Drawn last over a graph. Looking back, what came after the shown reading is dimmed and a hairline
+/// stays on it. Under the pointer a fainter one, and until the first drag what dragging does.
+priv fn timeline(a: App, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let n = a.cpu_past.len()
+    if n == 0 { return }
+    if a.rewound {
+        let back = a.back()
+        // A reading that has left the graph is older than all of it.
+        let x = if back is .Some(b) { middle(b, a.span(), w) } else { 0.0 }
+        fill(mut v, x, 0.0, w - x, h, ink(GRAPH, 0.68))
+        if back is .Some(_) { hairline(mut v, x, 0.0, h, 0.95) }
+    }
+    let .Some(under) = a.aim else { return }
+    hairline(mut v, middle(std.num.min(under, n - 1), a.span(), w), 0.0, h, if a.rewound { 0.4 } else { 0.6 })
+    if a.dragged { return }
+    let words = "Drag to go back"
+    let wide = v.measure_text(words, ui.Font.sized(11.0, ui.FACE_MEDIUM)) + 12.0
+    fill(mut v, w - wide - 4.0, 4.0, wide, 18.0, ink(GRAPH, 0.9), 5.0)
+    put(mut v, words, w - wide - 4.0, 5.0, wide, 11.0, ui.FACE_MEDIUM, 0.86, .Center)
+}
+
+/// Makes the graph just declared the handle on time.
+priv fn handle(a: App, mut v: ui.View<Msg>) {
+    v.on_drag() { e =>
+        match e.kind { .Start | .Move => .Some(.Seek(e.ratio_x())), _ => .None }
+    }
+    let aim = a.aim
+    let span = a.span()
+    v.on_input_masked(ui.InputMask.of(.Move).with(.Leave).with(.Cancel)) { move e =>
+        match e.kind {
+            .Move => {
+                let under = back_at(e.x / std.num.max(e.rect.w, 1.0), span)
+                if aim == .Some(under) { .Pass } else { .Send(.Aim(.Some(under))) }
+            }
+            _ => if aim.is_none() { .Pass } else { .Send(.Aim(.None)) }
+        }
+    }
+}
+
+priv fn graph_style(mut v: ui.View<Msg>) -> ui.StyleId { v.style(ui.Style { bg: .Some(ink(GRAPH, 1.0)), radius: 6.0, clip_children: true }) }
+
+/// A history as liquid under a line, each reading in the middle of its own place, the newest at the
+/// right. `top` names the scale.
+priv fn trace(a: App, mut v: ui.View<Msg>, key: str, past: [f32], w: f32, h: f32, bone: bool, label: str, top: str = "") {
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(h), style: graph_style(mut v) }) { mut v =>
+        v.describe_label("$label. Drag, or press H and L, to go back")
         let n = past.len()
-        if n < 2 { return }
-        let step = w / (HISTORY - 1).to_f32()
-        for i in 0..n - 1 {
-            let x = w - (n - 1 - i).to_f32() * step
-            let y1 = std.num.clamp(past[i], 0.0, 1.0)
-            let y2 = std.num.clamp(past[i + 1], 0.0, 1.0)
+        let span = a.span()
+        let step = w / span.to_f32()
+        for i in 0..n {
+            let y2 = std.num.clamp(past[i], 0.0, 1.0)
             if a.liquid {
-                let y0 = if i == 0 { y1 } else { std.num.clamp(past[i - 1], 0.0, 1.0) }
-                let y3 = if i + 2 < n { std.num.clamp(past[i + 2], 0.0, 1.0) } else { y2 }
+                if i == 0 { continue }
+                // From the reading before to this one.
+                let y1 = std.num.clamp(past[i - 1], 0.0, 1.0)
+                let y0 = if i == 1 { y1 } else { std.num.clamp(past[i - 2], 0.0, 1.0) }
+                let y3 = if i + 1 < n { std.num.clamp(past[i + 1], 0.0, 1.0) } else { y2 }
                 let _ = v.paint_rect(ui.PaintRect {
-                    at: ui.Rect.new(x, 0.0, step, h), material: TRACE
+                    at: ui.Rect.new(middle(n - i, span, w), 0.0, step, h), material: TRACE
                     // The second colour reaches the shader only with a border width.
                     border_w: 1.0
                     fill: ui.Color { r: y1, g: y2, b: 0.0, a: 1.0 }
@@ -727,10 +969,13 @@ priv fn trace(a: App, mut v: ui.View<Msg>, key: str, past: [f32], w: f32, h: f32
                 })
             } else {
                 let tall = std.num.max(y2 * (h - 3.0), 1.0)
+                let x = middle(n - 1 - i, span, w) - step * 0.5
                 fill(mut v, x, h - tall, step, tall, if bone { ink(BONE, 0.14) } else { ink(FRESH, 0.45) })
                 fill(mut v, x, h - tall - 1.0, step, 1.5, if bone { ink(BONE, 0.55) } else { ink(0xff5a5f, 1.0) })
             }
         }
+        if top != "" { scale(mut v, top) }
+        timeline(a, mut v, w, h)
     }
 }
 
@@ -749,6 +994,8 @@ priv fn legend(mut v: ui.View<Msg>, key: str, color: ui.Color, name: str, bytes:
 
 /// A line of a breakdown: a name and its value.
 priv fn fact(mut v: ui.View<Msg>, key: str, name: str, value: str, w: f32, alarm: bool = false) {
+    let room = w - v.measure_text(name, ui.Font.sized(12.0, ui.FACE_MEDIUM)) - 12.0
+    let value = fit(mut v, value, room, ui.Font.sized(12.0, ui.FACE_SEMIBOLD), true)
     v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(18.0) }) { mut v =>
         v.describe_label("$name $value")
         put(mut v, name, 0.0, 0.0, w, 12.0, ui.FACE_MEDIUM, 0.62)
@@ -756,18 +1003,24 @@ priv fn fact(mut v: ui.View<Msg>, key: str, name: str, value: str, w: f32, alarm
     }
 }
 
-priv fn flows(a: App, k: u64) -> Vec<f32> {
-    let out: Vec<f32> = Vec.with_capacity(a.flow_past.len())
-    for x in a.flow_past { out.push(x[k]) }
+/// One of the machine's rates over the newest `last` readings.
+priv fn flows(a: App, k: u64, last: u64 = HISTORY) -> Vec<f32> {
+    let n = a.flow_past.len()
+    let from = n - std.num.min(n, last)
+    let out: Vec<f32> = Vec.with_capacity(n - from)
+    for i in from..n { out.push(a.flow_past[i][k]) }
     out
 }
 
 /// Two directions around one line: `up` rises in red, `down` hangs in bone. Bars, because a curve
-/// through bursts would invent traffic between them.
-priv fn mirror(mut v: ui.View<Msg>, up: [f32], down: [f32], top: f64, x: f32, y: f32, w: f32, h: f32) {
+/// through bursts would invent traffic between them. `places` of them fill the width.
+priv fn mirror(mut v: ui.View<Msg>, up: [f32], down: [f32], top: f64, x: f32, y: f32, w: f32, h: f32, places: u64) {
     let mid = y + std.f32.round(h * 0.5)
     let half = h * 0.5 - 1.0
-    let step = w / HISTORY.to_f32()
+    let step = w / places.to_f32()
+    // Air between bars only where they are wide enough to keep their ink.
+    let bar = if step >= 2.0 { step - 0.7 } else { step }
+    let round: f32 = if step >= 2.0 { 0.8 } else { 0.0 }
     let n = up.len()
     fill(mut v, x, mid, w, 1.0, ink(BONE, 0.16))
     for i in 0..n {
@@ -775,8 +1028,8 @@ priv fn mirror(mut v: ui.View<Msg>, up: [f32], down: [f32], top: f64, x: f32, y:
         // The root keeps a trickle visible next to a burst; the scale label names the top.
         let rise = std.f32.sqrt(std.num.clamp((up[i].to_f64() / top).to_f32(), 0.0, 1.0)) * half
         let hang = std.f32.sqrt(std.num.clamp((down[i].to_f64() / top).to_f32(), 0.0, 1.0)) * half
-        if rise >= 0.75 { fill(mut v, at, mid - rise, step - 0.7, rise, ink(0xe11b33, 0.95), 0.8) }
-        if hang >= 0.75 { fill(mut v, at, mid + 1.0, step - 0.7, hang, ink(BONE, 0.42), 0.8) }
+        if rise >= 0.75 { fill(mut v, at, mid - rise, bar, rise, ink(0xe11b33, 0.95), round) }
+        if hang >= 0.75 { fill(mut v, at, mid + 1.0, bar, hang, ink(BONE, 0.42), round) }
     }
 }
 
@@ -831,13 +1084,22 @@ priv fn tile(a: App, mut v: ui.View<Msg>, l: Lens, w: f32, h: f32) {
                 put_small(mut v, "${rate_text(flow[k + i])}/s", 11.0, at, w - 22.0)
             }
             if !compact {
-                let up = flows(a, k + 1)
-                let down = flows(a, k)
+                let up = flows(a, k + 1, SPARK)
+                let down = flows(a, k, SPARK)
                 let top = std.num.max(ceiling(up.view_of(), 1.0e5), ceiling(down.view_of(), 1.0e5))
-                mirror(mut v, up.view_of(), down.view_of(), top, 11.0, h - 17.0, w - 22.0, 13.0)
+                mirror(mut v, up.view_of(), down.view_of(), top, 11.0, h - 17.0, w - 22.0, 13.0, SPARK)
+                if a.rewound { spark_past(a, mut v, 11.0, h - 17.0, w - 22.0, 13.0) }
             }
         }
     }
+}
+
+/// Dims what a tile's small graph shows after the moment looked at.
+priv fn spark_past(a: App, mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32) {
+    let back = if a.back() is .Some(b) { b } else { SPARK }
+    let at = if back < SPARK { x + w * ((SPARK - 1 - back).to_f32() + 0.5) / SPARK.to_f32() } else { x }
+    fill(mut v, at, y, x + w - at, h, ink(SOLID, 0.72))
+    if back < SPARK { hairline(mut v, at, y, h, 0.8) }
 }
 
 priv fn put_small(mut v: ui.View<Msg>, s: str, x: f32, y: f32, w: f32) {
@@ -911,11 +1173,31 @@ priv fn known(a: App, k: u64) -> f32 {
     sum
 }
 
-/// Height of the breakdown under the graph.
-priv fn facts_h(l: Lens) -> f32 { match l { .Memory => 74.0, .Battery => 54.0, _ => 36.0 } }
+/// Rows the wake-ups take: how many, and from whom most.
+priv fn wake_rows(a: App) -> u64 { if a.snap.wakes < 0.0 { 0 } else if a.waker().is_none() { 1 } else { 2 } }
 
-/// The chosen vital, large: three minutes of it, and the few facts that explain it.
-priv fn lens(a: App, mut v: ui.View<Msg>, w: f32, h: f32) {
+/// Height of the breakdown under the graph.
+priv fn facts_h(a: App) -> f32 {
+    match a.lens {
+        .Cpu => 36.0 + 18.0 * wake_rows(a).to_f32()
+        .Memory => 74.0
+        .Battery => 54.0 + 18.0 * std.num.clamp(a.awake.len(), 1u64, 3u64).to_f32()
+        _ => 36.0
+    }
+}
+
+/// Who keeps the Mac awake, three lines of it at most.
+priv fn awake_facts(a: App, mut v: ui.View<Msg>, w: f32) {
+    let n = a.awake.len()
+    if n == 0 { fact(mut v, "a0", "Kept awake by", "nothing", w) }
+    for i in 0..std.num.min(n, 3u64) {
+        let name = if i == 2 && n > 3 { "${n - 2} more" } else { a.awake[i].name.clone() }
+        v.row_at("aw", i, ui.Box { w: .Fixed(w) }) { mut v => fact(mut v, "a", if i == 0 { "Kept awake by" } else { "" }, name, w) }
+    }
+}
+
+/// The chosen vital, large: up to ten minutes of it, and the few facts that explain it.
+priv fn lens(a: App, mut v: ui.View<Msg>, w: f32, h: f32, facts: bool) {
     let s = a.snap.system
     let title = match a.lens { .Cpu => "All cores", .Memory => "Memory pressure", .Disk => "Disk", .Network => "Network", .Battery => "Power" }
     let state = match a.lens {
@@ -938,7 +1220,7 @@ priv fn lens(a: App, mut v: ui.View<Msg>, w: f32, h: f32) {
             fill(mut v, up_x - 12.0, 5.5, 7.0, 7.0, ink(0xe11b33, 1.0), 1.5)
         } else { put(mut v, state, 0.0, 0.0, w, 12.0, ui.FACE_SEMIBOLD, 0.94, .Right) }
     }
-    let tall = h - 20.0 - 8.0 - facts_h(a.lens)
+    let tall = h - 28.0 - (if facts { facts_h(a) } else { 0.0 })
     match a.lens {
         .Cpu => trace(a, mut v, "graph", a.cpu_past.view_of(), w, tall, false, "Processor history, now ${whole(a.cpu)}")
         .Memory => trace(a, mut v, "graph", a.press_past.view_of(), w, tall, false, "Memory pressure history, now ${whole(a.press)}")
@@ -947,23 +1229,23 @@ priv fn lens(a: App, mut v: ui.View<Msg>, w: f32, h: f32) {
             let top = ceiling(past.view_of(), 5.0)
             let shares: Vec<f32> = Vec.with_capacity(past.len())
             for x in past { shares.push((x.to_f64() / top).to_f32()) }
-            v.stack("scaled", ui.Box { w: .Fixed(w), h: .Fixed(tall) }) { mut v =>
-                trace(a, mut v, "graph", shares.view_of(), w, tall, true, "Power history")
-                scale(mut v, "${fixed(top, 0)} W")
-            }
+            trace(a, mut v, "graph", shares.view_of(), w, tall, true, "Power history", "${fixed(top, 0)} W")
         }
         _ => {
             let k = if a.lens == .Disk { READ } else { DOWN }
             let up = flows(a, k + 1)
             let down = flows(a, k)
             let top = std.num.max(ceiling(up.view_of(), 1.0e5), ceiling(down.view_of(), 1.0e5))
-            v.stack("graph", ui.Box { w: .Fixed(w), h: .Fixed(tall), style: v.style(ui.Style { bg: .Some(ink(0x141011, 1.0)), radius: 6.0, clip_children: true }) }) { mut v =>
-                v.describe_label("$title history, scale ${rate_text(top.to_f32())} per second")
-                mirror(mut v, up.view_of(), down.view_of(), top, 0.0, 0.0, w, tall)
+            v.stack("graph", ui.Box { w: .Fixed(w), h: .Fixed(tall), style: graph_style(mut v) }) { mut v =>
+                v.describe_label("$title history, scale ${rate_text(top.to_f32())} per second. Drag, or press H and L, to go back")
+                mirror(mut v, up.view_of(), down.view_of(), top, 0.0, 0.0, w, tall, a.span())
                 scale(mut v, "${scale_text(top)}/s")
+                timeline(a, mut v, w, tall)
             }
         }
     }
+    handle(a, mut v)
+    if !facts { return }
     gap(mut v, "g0", 8.0)
     match a.lens {
         .Cpu => {
@@ -971,6 +1253,9 @@ priv fn lens(a: App, mut v: ui.View<Msg>, w: f32, h: f32) {
             for i in 0..a.snap.loads.len() { if a.snap.loads[i] > a.snap.loads[best] { best = i } }
             fact(mut v, "f0", "Busiest core", if a.snap.loads.is_empty() { "–" } else { "${best + 1}, at ${whole(a.snap.loads[best])}" }, w)
             fact(mut v, "f1", "Load over 1, 5 and 15 min", "${fixed(s.load1.to_f64(), 1)}   ${fixed(s.load5.to_f64(), 1)}   ${fixed(s.load15.to_f64(), 1)}", w)
+            let rate = a.wake_rate()
+            if rate != "" { fact(mut v, "w0", "Wake-ups, your apps", rate, w) }
+            if a.waker() is .Some(i) { fact(mut v, "w1", "Most from", full_name(a.snap.procs[i]), w) }
         }
         .Memory => {
             makeup(a, mut v, w)
@@ -991,6 +1276,7 @@ priv fn lens(a: App, mut v: ui.View<Msg>, w: f32, h: f32) {
             fact(mut v, "f0", if s.watts < 0.0 { "Going into the battery" } else { "Whole Mac, from the battery" }, if s.watts == 0.0 { "–" } else { watts_text(s.watts.abs()) }, w)
             fact(mut v, "f1", "Your apps' CPU work", watts_text(known(a, POWER)), w)
             fact(mut v, "f2", "Charge cycles", if s.cycles == 0 { "–" } else { "${s.cycles}" }, w)
+            awake_facts(a, mut v, w)
         }
     }
 }
@@ -1006,89 +1292,269 @@ priv fn scale(mut v: ui.View<Msg>, words: str) {
     let _ = v.paint_text(words, ui.PaintText { at: ui.Rect.new(7.0, 4.0, 120.0, 16.0), color: ink(BONE, 0.5), font: ui.Font.sized(10.5, ui.FACE_MEDIUM) })
 }
 
+/// The right side while Settings, Keys or Clear the desk is open.
+priv fn sheet(a: App, mut v: ui.View<Msg>, w: f32) {
+    v.col("sheet", ui.Box { w: .Fixed(PANEL_W - THUMB_W), h: .Fill, pad: ui.Insets { left: 20.0 - THUMB_W, top: 12.0, right: 20.0, bottom: 12.0 } }) { mut v =>
+        v.row("top", ui.Box { w: .Fixed(w), h: .Fixed(36.0), align: .Center }) { mut v =>
+            let title = match a.sheet { .Settings => "Settings", .Desk => "Clear the desk", _ => "Keys" }
+            v.text("title", title, style(mut v, 22.0, SERIF, 1.0))
+            v.space()
+            button(mut v, "done", "Done", 54.0, false, .Sheet(a.sheet))
+        }
+        gap(mut v, "g", 8.0)
+        match a.sheet { .Settings => settings(a, mut v, w), .Desk => desk_list(a, mut v, w), _ => key_list(mut v, w) }
+    }
+}
+
+/// The card's title beside Dismiss: on one line, or broken after how long it slept.
+priv fn card_title(a: App, mut v: ui.View<Msg>, room: f32) -> Vec<str> {
+    let f = ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+    if v.measure_text(a.card.title, f) <= room { return [a.card.title.clone()] }
+    let parts = a.card.title.split(", ")
+    if parts.len() < 2 { return [fit(mut v, a.card.title, room, f)] }
+    ["${parts[0]},", fit(mut v, parts[1], room, f)]
+}
+
+priv fn card_room(mut v: ui.View<Msg>, w: f32) -> f32 { w - word_w(mut v, "Dismiss") - 6.0 }
+
+priv fn card_h(a: App, mut v: ui.View<Msg>, w: f32) -> f32 {
+    let n = a.card.rows.len()
+    let room = card_room(mut v, w)
+    let lines = card_title(a, mut v, room).len()
+    // Title, what ran and its note, then the rule with air on both sides.
+    std.num.max(22.0, 18.0 * lines.to_f32()) + (if n == 0 { 0.0 } else { 38.0 + 20.0 * n.to_f32() }) + 23.0
+}
+
+/// What happened while the Mac slept, until it is dismissed.
+priv fn night_card(a: App, mut v: ui.View<Msg>, w: f32) {
+    let small = ui.Font.sized(12.0, ui.FACE_REGULAR)
+    let room = card_room(mut v, w)
+    let lines = card_title(a, mut v, room)
+    let head = std.num.max(22.0, 18.0 * lines.len().to_f32())
+    v.col("card", ui.Box { w: .Fixed(w) }) { mut v =>
+        v.row("top", ui.Box { w: .Fixed(w), h: .Fixed(head), gap: 6.0 }) { mut v =>
+            v.stack("slept", ui.Box { w: .Fixed(room), h: .Fixed(head) }) { mut v =>
+                v.describe_label(a.card.title.clone())
+                for i in 0..lines.len() { put(mut v, lines[i], 0.0, 1.0 + 18.0 * i.to_f32(), room, 13.0, ui.FACE_SEMIBOLD, 0.98) }
+            }
+            word(mut v, "dismiss", "Dismiss", .DismissNight)
+            v.describe_label("Dismiss the overnight card")
+        }
+        if !a.card.rows.is_empty() {
+            gap(mut v, "gt", 4.0)
+            v.stack("ran", ui.Box { w: .Fixed(w), h: .Fixed(18.0) }) { mut v =>
+                v.describe_label("Ran while asleep, CPU time")
+                put(mut v, "Ran while asleep", 0.0, 0.0, w, 11.0, ui.FACE_SEMIBOLD, 0.55)
+                put(mut v, "CPU time", 0.0, 0.0, w - 6.0, 11.0, ui.FACE_SEMIBOLD, 0.55, .Right)
+            }
+            let row = v.style(ui.Style { radius: 5.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(ink(SOLID, 1.0)) })
+            for i in 0..a.card.rows.len() {
+                v.stack_at("ran", i, ui.Box { w: .Fixed(w), h: .Fixed(20.0), style: row }) { mut v =>
+                    let time = spent_text(a.card.rows[i].cpu_s)
+                    v.on_click(.Reveal(a.card.rows[i].pid))
+                    v.describe_label("${a.card.rows[i].name}, $time of CPU time. Show in the list")
+                    put(mut v, fit(mut v, a.card.rows[i].name, w - 100.0, small, true), 0.0, 2.0, w - 90.0, 12.0, ui.FACE_REGULAR, 0.92)
+                    put(mut v, time, 0.0, 2.0, w - 6.0, 12.0, ui.FACE_SEMIBOLD, 0.92, .Right)
+                }
+            }
+            gap(mut v, "gn", 6.0)
+            v.text("note", NIGHT_NOTE.clone(), style(mut v, 11.0, ui.FACE_REGULAR, 0.5))
+        }
+        gap(mut v, "g0", 10.0)
+        v.rect("rule", ui.Box { w: .Fixed(w), h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(ink(LIFTED, 1.0)) }) })
+        gap(mut v, "g1", 12.0)
+    }
+}
+
 priv fn panel(a: App, mut v: ui.View<Msg>) {
     let w = PANEL_W - 40.0
     let compact = a.h < 720.0
     // Force is offered in the panel, so an ending that needs it comes first.
-    if a.sheet != .None && a.ending.stage != .Stuck {
-        v.col("sheet", ui.Box { w: .Fixed(PANEL_W - THUMB_W), h: .Fill, pad: ui.Insets { left: 20.0 - THUMB_W, top: 12.0, right: 20.0, bottom: 12.0 } }) { mut v =>
-            v.row("top", ui.Box { w: .Fixed(w), h: .Fixed(36.0), align: .Center }) { mut v =>
-                v.text("title", if a.sheet == .Settings { "Settings" } else { "Keys" }, style(mut v, 22.0, SERIF, 1.0))
-                v.space()
-                button(mut v, "done", "Done", 54.0, false, .Sheet(a.sheet))
-            }
-            gap(mut v, "g", 8.0)
-            if a.sheet == .Settings { settings(a, mut v, w) } else { key_list(mut v, w) }
-        }
-        return
-    }
-    let picked: Option<u64> = if a.picked is .Some(pid) { a.find(pid) } else { .None }
+    if a.sheet != .None && a.ending.stage != .Stuck { sheet(a, mut v, w); return }
+    let picked = a.chosen()
     let has_battery = a.snap.system.battery != 0
     let half = (w - 8.0) * 0.5
     let tile_h: f32 = if compact { 56.0 } else { 78.0 }
     let strip: f32 = if !has_battery { 0.0 } else if compact { 32.0 } else { 38.0 }
     let above = (if compact { 12.0 } else { 16.0 }) + 2.0 * tile_h + 8.0 + (if has_battery { strip + 8.0 } else { 0.0 }) + (if compact { 10.0 } else { 16.0 })
     let left = a.h - above - 12.0
+    // In a low window the details take the place of the graph.
+    let low = a.h < 700.0 && picked.is_some()
+    // Short of a tall one, of the facts under it.
+    let facts = picked.is_none() || a.h >= 900.0
+    let under = if facts { facts_h(a) } else { 0.0 }
+    let card = picked.is_none() && a.card.woke_us != 0
     // The details need a set height; without them the graph takes the room.
     let graph: f32 = if compact { 56.0 } else { 96.0 }
-    if picked.is_none() { graph = std.num.clamp(left - 28.0 - facts_h(a.lens) - 40.0, graph, 200.0) }
-    let lens_h = 28.0 + facts_h(a.lens) + graph
+    if picked.is_none() { graph = std.num.clamp(left - (if card { card_h(a, mut v, w) } else { 0.0 }) - 28.0 - under - 40.0, graph, 200.0) }
+    let lens_h = 28.0 + under + graph
     v.col("panel", ui.Box { w: .Fixed(PANEL_W - THUMB_W), h: .Fill, pad: ui.Insets { left: 20.0 - THUMB_W, top: if compact { 12.0 } else { 16.0 }, right: 20.0, bottom: 12.0 } }) { mut v =>
         v.row("vitals0", ui.Box { w: .Fixed(w), gap: 8.0 }) { mut v => tile(a, mut v, .Cpu, half, tile_h); tile(a, mut v, .Memory, half, tile_h) }
         gap(mut v, "g0", 8.0)
         v.row("vitals1", ui.Box { w: .Fixed(w), gap: 8.0 }) { mut v => tile(a, mut v, .Disk, half, tile_h); tile(a, mut v, .Network, half, tile_h) }
         if has_battery { gap(mut v, "g1", 8.0); battery(a, mut v, w, strip) }
         gap(mut v, "g2", if compact { 10.0 } else { 16.0 })
-        v.col("lens", ui.Box { w: .Fixed(w) }) { mut v => lens(a, mut v, w, lens_h) }
-        if picked is .Some(i) { gap(mut v, "g3", 10.0); detail(a, mut v, i, w, left - lens_h - 10.0) }
+        if card { night_card(a, mut v, w) }
+        if !low { v.col("lens", ui.Box { w: .Fixed(w) }) { mut v => lens(a, mut v, w, lens_h, facts) } }
+        if picked is .Some(i) {
+            // Keyed by the process, so another one starts from the top.
+            if low { v.scroll("d${a.snap.procs[i].pid}", ui.Box { w: .Fixed(w), h: .Fixed(left) }) { mut v => detail(a, mut v, i, w, left, true) } }
+            else { gap(mut v, "g3", 10.0); detail(a, mut v, i, w, left - lens_h - 10.0, false) }
+        }
     }
 }
 
-/// One setting: what it is, what it means, and the answers. The default comes first where there are two.
-priv fn choice(mut v: ui.View<Msg>, key: str, title: str, note: str, w: f32, each: f32, answers: [(str, Msg)], on: u64) {
-    v.row(key, ui.Box { w: .Fixed(w), h: .Fixed(58.0), align: .Center }) { mut v =>
-        put(mut v, title, 0.0, 9.0, w, 13.0, ui.FACE_SEMIBOLD, 0.95)
-        put(mut v, note, 0.0, 30.0, w, 11.5, ui.FACE_REGULAR, 0.58)
-        fill(mut v, 0.0, 57.0, w, 1.0, ink(LIFTED, 1.0))
-        v.space()
-        v.col("side", ui.Box { w: .Fixed(each * answers.len().to_f32()), h: .Fixed(58.0), pad: ui.Insets { top: 5.0 } }) { mut v =>
-            let all: Vec<(str, f32, Msg)> = []
-            for a in answers { all.push((a.0.clone(), each, a.1.clone())) }
-            tabs(mut v, "t", all.view_of(), on)
+/// One app of Clear the desk: a box to tick, its memory, and why one might keep it.
+priv fn desk_row(a: App, mut v: ui.View<Msg>, i: u64, w: f32) {
+    let l: view DeskLine = a.desk.lines[i]
+    let pid = l.pid
+    // Once asked, the chosen stay as they were and say so; the others step back until it is over.
+    let asked = a.asked(l)
+    let over = a.desk.quitting.is_empty()
+    let on = asked || a.ticked(l)
+    let dim: f32 = if over || asked { 1.0 } else { 0.4 }
+    let why = unused_text(l.unused_s)
+    if asked { why = "asked to quit" } else {
+        if l.awake { why.push("  ·  keeps Mac awake") }
+        if l.cpu > BUSY_CPU { why.push("  ·  ${percent_text(l.cpu)} CPU") }
+    }
+    let mem = size_text(l.mem)
+    let s = v.style(ui.Style { radius: 6.0, bg: .Some(if on { ink(CHOSEN, 1.0) } else { ui.Color.clear() }), hover_bg: .Some(ink(if on { 0x5b3a41 } else { SOLID }, 1.0)) })
+    let plain = v.style(ui.Style { radius: 6.0, bg: .Some(if on { ink(CHOSEN, 1.0) } else { ui.Color.clear() }) })
+    v.stack_ix(pid.to_u64(), ui.Box { w: .Fixed(w), h: .Fixed(42.0), style: if over { s } else { plain } }) { mut v =>
+        if over { v.on_click(.DeskTick(pid)); v.describe_switch(on) }
+        v.describe_label("${l.name}, $mem, $why")
+        put(mut v, if on { "☑" } else { "☐" }, 6.0, 12.0, 16.0, 14.0, ui.FACE_REGULAR, (if on { 1.0 } else { 0.7 }) * dim)
+        put(mut v, fit(mut v, l.name, w - 106.0, ui.Font.sized(13.0, ui.FACE_SEMIBOLD), true), 28.0, 4.0, w - 90.0, 13.0, ui.FACE_SEMIBOLD, 0.95 * dim)
+        put_number(mut v, mem, 0.0, w - 8.0, 0.92 * dim)
+        let f = ui.Font.sized(11.5, ui.FACE_REGULAR)
+        put(mut v, fit(mut v, why, w - 34.0, f), 28.0, 22.0, w - 30.0, 11.5, ui.FACE_REGULAR, (if asked { 0.9 } else if l.awake || l.cpu > BUSY_CPU { 0.8 } else { 0.55 }) * dim)
+    }
+}
+
+/// Lines of quiet text.
+priv fn prose(mut v: ui.View<Msg>, key: str, words: str, w: f32, alpha: f32, most: u64 = 3) {
+    let lines = wrap(mut v, words, w, ui.Font.sized(12.0, ui.FACE_REGULAR), most)
+    for i in 0..lines.len() {
+        v.stack_at(key, i, ui.Box { w: .Fixed(w), h: .Fixed(18.0) }) { mut v =>
+            v.describe_label(lines[i].clone())
+            put(mut v, lines[i], 0.0, 0.0, w, 12.0, ui.FACE_REGULAR, alpha)
         }
     }
+}
+
+/// Clear the desk: the apps nobody has used for a while, and asking the ticked ones to close.
+priv fn desk_list(a: App, mut v: ui.View<Msg>, w: f32) {
+    let n = a.desk.lines.len()
+    if n == 0 { prose(mut v, "none", a.watching_words(), w, 0.7) } else {
+        // The button and the notes under the list stay in sight; the list scrolls.
+        let room = std.num.max(a.h - 196.0, 84.0)
+        v.scroll("apps", ui.Box { w: .Fixed(w), h: .Fixed(std.num.min(42.0 * n.to_f32(), room)) }) { mut v =>
+            for i in 0..n { desk_row(a, mut v, i, w) }
+        }
+    }
+    gap(mut v, "g0", 12.0)
+    let words = a.quit_words()
+    if words != "" && a.desk.quitting.is_empty() { button(mut v, "quit", words, w, true, .DeskQuit, 30.0) }
+    else if n > 0 && a.desk.quitting.is_empty() && a.desk.note == "" { prose(mut v, "how", "Tick the apps you want to quit.", w, 0.7) }
+    if a.desk.note != "" { gap(mut v, "g1", 4.0); prose(mut v, "note", a.desk.note, w, 0.92) }
+    if n > 0 {
+        gap(mut v, "g2", 8.0)
+        prose(mut v, "polite", "Each is asked to quit, as with Cmd+Q.", w, 0.5)
+        prose(mut v, "never", "Never by force.", w, 0.5)
+    }
+}
+
+/// One setting: its name and what it means on the left, its answers on the right. The default comes
+/// first where there are two. `full` is the whole sentence where `note` is only the short of it.
+priv fn choice(mut v: ui.View<Msg>, key: str, title: str, note: str, full: str, w: f32, answers: [(str, Msg)], on: u64) {
+    // Each answer can be clicked half-way to its neighbours. The last one's half hangs past the
+    // edge, so that its word ends on it.
+    let face = ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+    let all: Vec<(str, f32, Msg)> = []
+    let wide: f32 = 0.0
+    for a in answers {
+        let one = v.measure_text(a.0, face) + WORD_GAP
+        all.push((a.0.clone(), one, a.1.clone()))
+        wide += one
+    }
+    let reach = w + WORD_GAP * 0.5
+    v.row(key, ui.Box { w: .Fixed(reach), h: .Fixed(SETTING_H) }) { mut v =>
+        fill(mut v, 0.0, SETTING_H - 1.0, w, 1.0, ink(LIFTED, 1.0))
+        v.col("what", ui.Box { w: .Fixed(reach - wide), h: .Fixed(SETTING_H), pad: ui.Insets { top: 9.0 }, gap: 4.0, align: .Start }) { mut v =>
+            v.text("name", title, style(mut v, 13.0, ui.FACE_SEMIBOLD, 0.95))
+            v.text("note", note, style(mut v, 11.5, ui.FACE_REGULAR, 0.58))
+            if full != "" { v.describe_label(full) }
+        }
+        v.col("side", ui.Box { w: .Fixed(wide), h: .Fixed(SETTING_H), pad: ui.Insets { top: 3.0 } }) { mut v =>
+            tabs(mut v, "t", all.view_of(), on, WORD_GAP * 0.5)
+        }
+    }
+    // Only a control can be hovered. Listening on the row makes it one, so its help shows anywhere on it.
+    if full != "" { v.on_input_masked(ui.InputMask.of(.Leave)) { move _e => .Pass } }
+}
+
+/// The whole of a note that had to be shortened, or nothing.
+priv fn sentence(a: App, key: str) -> str {
+    match key {
+        "bar" => "The vial is memory pressure"
+        "barpace" => "Slower while nobody touches the Mac"
+        "login" => match a.login { 2 => "In System Settings, Login Items", 3 => "Move Nabz to the Applications folder", _ => "Straight into the menu bar, no window" }
+        _ => ""
+    }
+}
+
+/// What the footer says while the pointer is on a setting with more to say.
+priv fn setting_help(a: App, mut v: ui.View<Msg>) -> str {
+    if a.sheet != .Settings { return "" }
+    let sheet = v.scope_id().child("sheet")
+    for key in ["bar", "barpace", "login"] {
+        if v.hover_within(sheet.child(key)) { return sentence(a, key) }
+    }
+    ""
 }
 
 priv fn either(on: bool) -> u64 { if on { 1 } else { 0 } }
 
 priv fn settings(a: App, mut v: ui.View<Msg>, w: f32) {
     let s = a.settings
-    let login = match a.login { 2 => "Allow Nabz in System Settings, Login Items", 3 => "macOS refused. Move Nabz to Applications.", _ => "Straight into the menu bar, no window" }
-    choice(mut v, "bar", "Menu bar", "The dot is memory pressure", w, 48.0, [("Both", Msg.Bar(.Both)), ("CPU", Msg.Bar(.Cpu)), ("Mem", Msg.Bar(.Memory)), ("Dot", Msg.Bar(.Dot))], s.bar.index())
-    choice(mut v, "barpace", "Menu bar refresh", "Slower while nobody touches the Mac", w, 42.0, [("2 s", Msg.BarPace(0)), ("5 s", Msg.BarPace(1)), ("10 s", Msg.BarPace(2)), ("30 s", Msg.BarPace(3))], s.bar_pace)
-    choice(mut v, "pace", "Window refresh", "While you use Nabz", w, 42.0, [("1 s", Msg.Pace(0)), ("2 s", Msg.Pace(1)), ("5 s", Msg.Pace(2))], a.pace)
-    choice(mut v, "rest", "While you use other apps", "Resting takes less memory and CPU", w, 58.0, [("Rest", Msg.Choose(.StayLive, false)), ("Live", Msg.Choose(.StayLive, true))], either(s.stay_live))
-    choice(mut v, "still", "Liquid", "Still takes less memory and CPU", w, 58.0, [("Moves", Msg.Choose(.Still, false)), ("Still", Msg.Choose(.Still, true))], either(s.still))
-    choice(mut v, "close", "Closing the window", "Cmd+Q always quits", w, 58.0, [("Hides", Msg.Choose(.QuitOnClose, false)), ("Quits", Msg.Choose(.QuitOnClose, true))], either(s.quit_on_close))
-    choice(mut v, "login", "Open at login", login, w, 58.0, [("Off", Msg.Login(false)), ("On", Msg.Login(true))], either(a.login == 1 || a.login == 2))
+    let login = match a.login { 2 => "Allow it in Login Items", 3 => "Refused. Move to Applications", _ => "Opens in the menu bar" }
+    choice(mut v, "bar", "Menu bar", "Vial: RAM pressure", sentence(a, "bar"), w, [("Both", Msg.Bar(.Both)), ("CPU", Msg.Bar(.Cpu)), ("Mem", Msg.Bar(.Memory)), ("Vial", Msg.Bar(.Vial))], s.bar.index())
+    choice(mut v, "barpace", "Menu bar refresh", "Slower when idle", sentence(a, "barpace"), w, [("2 s", Msg.BarPace(0)), ("5 s", Msg.BarPace(1)), ("10 s", Msg.BarPace(2)), ("30 s", Msg.BarPace(3))], s.bar_pace)
+    choice(mut v, "pace", "Window refresh", "While you use Nabz", "", w, [("1 s", Msg.Pace(0)), ("2 s", Msg.Pace(1)), ("5 s", Msg.Pace(2))], a.pace)
+    choice(mut v, "rest", "While you use other apps", "Rest saves memory and CPU", "", w, [("Rest", Msg.Choose(.StayLive, false)), ("Live", Msg.Choose(.StayLive, true))], either(s.stay_live))
+    choice(mut v, "still", "Liquid", "Still saves memory and CPU", "", w, [("Moves", Msg.Choose(.Still, false)), ("Still", Msg.Choose(.Still, true))], either(s.still))
+    choice(mut v, "close", "Closing the window", "Cmd+Q always quits", "", w, [("Hides", Msg.Choose(.QuitOnClose, false)), ("Quits", Msg.Choose(.QuitOnClose, true))], either(s.quit_on_close))
+    choice(mut v, "login", "Open at login", login, sentence(a, "login"), w, [("Off", Msg.Login(false)), ("On", Msg.Login(true))], either(a.login == 1 || a.login == 2))
+    choice(mut v, "news", "New versions", "Asks GitHub once a day", "", w, [("Off", Msg.Choose(.News, false)), ("Tell me", Msg.Choose(.News, true))], either(s.news))
     gap(mut v, "g", 12.0)
+    v.text("private", "The version check sends nothing about you.", style(mut v, 11.5, ui.FACE_REGULAR, 0.58))
+    gap(mut v, "g1", 3.0)
     v.text("kept", "View, tile and sorting are remembered.", style(mut v, 11.5, ui.FACE_REGULAR, 0.58))
 }
 
+/// Every key, by what it is for. A line with nothing beside it is a heading.
 priv fn key_list(mut v: ui.View<Msg>, w: f32) {
-    let all: [(str, str)] = [("j  k", "Down, up"), ("gg  G", "First, last"), ("Ctrl d  Ctrl u", "Half a page down, up"), ("l  h", "Open and go in, close and go out"),
-        ("E", "Expand all, or collapse all"), ("/", "Search. Return keeps it, Esc clears"), ("dd", "Ask to end it, then y or n"), ("1 to 5", "CPU, memory, disk, net, battery"), ("p", "Pause"),
-        ("?", "These keys"), ("Cmd ,", "Settings"), ("Cmd W", "Close the window"), ("Cmd Q", "Quit")]
+    let all: [(str, str)] = [
+        ("Move", ""), ("j  k", "Down, up"), ("gg  G", "First, last"), ("Ctrl d  Ctrl u", "Half a page down, up"), ("l  h", "Open and go in, close and go out"), ("E", "Expand all, or collapse all")
+        ("Find", ""), ("/", "Search. Return keeps it"), (":", "Search by port"), ("1 to 5", "CPU, memory, disk, net, battery")
+        ("The picked process", ""), ("o", "Open its port, or show in Finder"), ("yy  yp  yc", "Copy path, PID, command"), ("dd", "Ask to end it, then y or n")
+        ("Time", ""), ("H  L", "Earlier, later"), ("m", "Mark, and compare with it"), ("p", "Pause, or back to now"), ("Esc", "One step back")
+        ("Window", ""), ("?", "These keys"), ("Cmd ,", "Settings"), ("Cmd W  Cmd Q", "Close the window, quit")
+    ]
     v.col("all", ui.Box { w: .Fixed(w) }) { mut v =>
         for i in 0..all.len() {
-            v.stack_ix(i, ui.Box { w: .Fixed(w), h: .Fixed(28.0) }) { mut v =>
-                v.describe_label("${all[i].0}: ${all[i].1}")
-                put(mut v, all[i].0, 0.0, 4.0, 92.0, 12.0, ui.FACE_SEMIBOLD, 0.95)
-                put(mut v, all[i].1, 94.0, 4.0, w - 94.0, 12.0, ui.FACE_REGULAR, 0.7)
+            let head = all[i].1 == ""
+            v.stack_ix(i, ui.Box { w: .Fixed(w), h: .Fixed(if head { 25.0 } else { 21.0 }) }) { mut v =>
+                v.describe_label(if head { all[i].0.clone() } else { "${all[i].0}: ${all[i].1}" })
+                if head { put(mut v, all[i].0, 0.0, 7.0, w, 11.0, ui.FACE_SEMIBOLD, 0.5) } else {
+                    put(mut v, all[i].0, 0.0, 1.0, 94.0, 12.0, ui.FACE_SEMIBOLD, 0.95)
+                    put(mut v, all[i].1, 96.0, 1.0, w - 96.0, 12.0, ui.FACE_REGULAR, 0.7)
+                }
             }
         }
     }
-    gap(mut v, "g", 6.0)
+    gap(mut v, "g", 8.0)
     v.text("more", "Arrows, Return and Cmd+Delete work too.", style(mut v, 11.5, ui.FACE_REGULAR, 0.58))
 }
 
@@ -1196,7 +1662,50 @@ priv fn pair(mut v: ui.View<Msg>, key: str, name: str, values: (str, str), w: f3
     }
 }
 
-priv fn detail(a: App, mut v: ui.View<Msg>, i: u64, w: f32, room: f32) {
+/// Why the picked process keeps the Mac awake, in its own words once they are read.
+priv fn awake_words(a: App, pr: Proc, read: bool) -> str {
+    if pr.flags & AWAKE == 0 { "" } else if read && a.detail.awake != "" { "Keeps this Mac awake: “${a.detail.awake}”" } else { "Keeps this Mac awake" }
+}
+
+/// What can be done with the picked process without ending it. One that has ended can only be copied.
+priv fn links(a: App, mut v: ui.View<Msg>, w: f32, ended: bool) {
+    if !ended {
+        v.row("go", ui.Box { w: .Fixed(w), h: .Fixed(22.0), gap: 6.0 }) { mut v =>
+            let port = a.port_to_open()
+            if port != 0 {
+                word(mut v, "open", "Open :$port", .Open)
+                v.describe_label("Open localhost:$port in the browser")
+            }
+            word(mut v, "finder", "Show in Finder", .ShowFile)
+        }
+    }
+    v.row("copy", ui.Box { w: .Fixed(w), h: .Fixed(22.0), gap: 6.0 }) { mut v =>
+        // Says what the three words after it do.
+        let lead = word_w(mut v, "Copy") - 6.0
+        v.stack("lead", ui.Box { w: .Fixed(lead), h: .Fixed(22.0) }) { mut v =>
+            put(mut v, "Copy", 6.0, 1.5, lead, 12.0, ui.FACE_SEMIBOLD, 0.5)
+        }
+        word(mut v, "path", "path", .Copy(.Path))
+        v.describe_label("Copy path")
+        word(mut v, "pid", "PID", .Copy(.Pid))
+        v.describe_label("Copy PID")
+        word(mut v, "cmd", "command", .Copy(.Command))
+        v.describe_label("Copy command line")
+    }
+}
+
+/// Lines of a fact about the picked process.
+priv fn told(mut v: ui.View<Msg>, key: str, lines: Vec<str>, w: f32) {
+    for i in 0..lines.len() {
+        v.stack_at(key, i, ui.Box { w: .Fixed(w), h: .Fixed(16.0) }) { mut v =>
+            v.describe_label(lines[i].clone())
+            put(mut v, lines[i], 0.0, 0.0, w, 11.5, ui.FACE_MEDIUM, 0.82)
+        }
+    }
+}
+
+/// `whole` says everything, and the column around it scrolls if that is more than `room`.
+priv fn detail(a: App, mut v: ui.View<Msg>, i: u64, w: f32, room: f32, whole: bool) {
     let pr: view Proc = a.snap.procs[i]
     let pid = pr.pid
     let shape = if a.shape == .Flat { Shape.Owner } else { a.shape }
@@ -1206,21 +1715,43 @@ priv fn detail(a: App, mut v: ui.View<Msg>, i: u64, w: f32, room: f32) {
     let elsewhere = pr.ppid != 0 && pr.ppid != parent && pr.ppid != pid
     let measured = pr.flags & MEASURED != 0
     let coarse = pr.flags & COARSE != 0
-    let path = if a.detail.pid == pid { a.detail.path.clone() } else { "" }
-    let args = if a.detail.pid == pid { a.detail.args.clone() } else { "" }
-    // The chain and the totals stay; path, arguments and the note go first when room is short.
+    // A pid can be reused, so both must be the ones that were read.
+    let read = a.detail.pid == pid && a.detail.start_us == pr.start_us
+    let path = if read { a.detail.path.clone() } else { "" }
+    let args = if read { a.detail.args.clone() } else { "" }
+    let ended = a.has_ended(pid)
+    let running = a.running_text(pr)
+    let small = ui.Font.sized(11.5, ui.FACE_MEDIUM)
+    let ports = wrap(mut v, ports_text(pr), w, small, 2)
+    let why = wrap(mut v, awake_words(a, pr, read), w, small, 2)
+    // Looking back there is nothing to end, but a request already sent is still followed.
+    let past = a.rewound && (a.ending.stage == .Idle || a.ending.in_row)
+    let end_h: f32 = if !past { ending_h(a) } else if ended { 20.0 } else { 0.0 }
     let extras: u64 = match a.lens { .Disk | .Network => 2, .Battery => 1, _ => 0 }
-    let base: f32 = ending_h(a) + 17.0 * extras.to_f32() + 42.0 + 22.0 + (if elsewhere { 26.0 } else { 0.0 }) + 80.0
-    let links = std.num.min(n, std.num.max((std.num.max(room - base - 40.0, 0.0) / 21.0).to_u64(), 2u64))
-    let left = room - base - links.to_f32() * 21.0
-    let show_path = path != "" && left >= 26.0
-    let show_note = coarse && left >= (if show_path { 44.0 } else { 18.0 })
-    let arg_lines: u64 = if args == "" { 0 } else if left >= 80.0 { 2 } else if left >= 62.0 { 1 } else { 0 }
+    // What is always there: the title, what it says of itself, the links and the figures.
+    let always: f32 = 46.0 + (if running != "" { 16.0 } else { 0.0 }) + end_h + (if ended { 26.0 } else { 48.0 })
+        + 16.0 * (ports.len() + why.len()).to_f32() + 7.0 + 17.0 * (3 + extras).to_f32()
+    let left = room - always
+    // Then, as room allows: the path, the arguments, the chain, who launched it, the note.
+    // Where all is said, nothing is left out and the column scrolls.
+    let f = ui.Font.sized(11.0, ui.FACE_REGULAR)
+    let arg_want: u64 = if args == "" { 0 } else if v.measure_text(args, f) > w { 2 } else { 1 }
+    let show_path = path != "" && (whole || left >= 22.0)
+    if show_path { left -= 22.0 }
+    let arg_room: u64 = if whole || left >= 33.0 { 2 } else if left >= 18.0 { 1 } else { 0 }
+    let arg_lines = std.num.min(arg_want, arg_room)
+    left -= 15.0 * arg_lines.to_f32()
+    let by: f32 = if elsewhere { 26.0 } else { 0.0 }
+    let links_n: u64 = if n < 2 || (!whole && left < 62.0) { 0 } else { std.num.min(n, std.num.max((std.num.max(left - 20.0 - by, 0.0) / 21.0).to_u64(), 2u64)) }
+    if links_n > 0 { left -= 20.0 + 21.0 * links_n.to_f32() }
+    let show_by = elsewhere && (whole || left >= 26.0)
+    if show_by { left -= 26.0 }
+    let show_note = coarse && (whole || left >= 20.0)
     v.col("detail", ui.Box { w: .Fixed(w) }) { mut v =>
         v.rect("rule", ui.Box { w: .Fixed(w), h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(ink(LIFTED, 1.0)) }) })
         gap(mut v, "g0", 7.0)
         v.row("title", ui.Box { w: .Fixed(w), h: .Fixed(20.0), align: .Center }) { mut v =>
-            v.text("name", fit(mut v, pr.name, w - 28.0, ui.Font.sized(15.0, ui.FACE_SEMIBOLD), true), style(mut v, 15.0, ui.FACE_SEMIBOLD, 1.0))
+            v.text("name", fit(mut v, full_name(pr), w - 28.0, ui.Font.sized(15.0, ui.FACE_SEMIBOLD), true), style(mut v, 15.0, ui.FACE_SEMIBOLD, 1.0))
             v.space()
             let s = v.style(ui.Style { font: ui.Font.aligned(15.0, ui.FACE_REGULAR, .Center), color: .Some(ink(BONE, 0.7)), radius: 5.0, text_trim: .Cap, pad: ui.Insets.zero(), bg: .Some(ui.Color.clear()), hover_bg: .Some(ink(LIFTED, 1.0)) })
             v.button_box("close", "×", .Fixed(22.0), .Fixed(20.0), s, .Unpick)
@@ -1229,22 +1760,30 @@ priv fn detail(a: App, mut v: ui.View<Msg>, i: u64, w: f32, room: f32) {
         let role = role_name(pr.role)
         let kind = if role != "" { role.clone() } else if pr.flags & APP != 0 { "App" } else if pr.flags & ZOMBIE != 0 { "Exited" } else { "Process" }
         v.text("role", "$kind  ·  PID $pid  ·  ${if pr.threads == 1 { "1 thread" } else { "${pr.threads} threads" }}", style(mut v, 12.0, ui.FACE_REGULAR, 0.62))
+        if running != "" { v.text("running", running.clone(), style(mut v, 12.0, ui.FACE_REGULAR, 0.62)) }
         let total = totals(a, shape, chain.view_of(), pid)
-        ending(a, mut v, pr, if total is .Some(t) { t.below } else { 0 }, w)
-        if n > 1 {
-        v.text("belongs", "Belongs to", style(mut v, 11.0, ui.FACE_SEMIBOLD, 0.55))
-        gap(mut v, "g2", 3.0)
-        // A long chain keeps its root and its end.
-        let skip = n - links
-        for k in 0..links {
-            let at = if k == 0 { 0 } else { k + skip }
-            let up = chain[at]
-            let name = if a.find(up) is .Some(j) { a.snap.procs[j].name.clone() } else { "PID $up" }
-            let label = if k == 0 && skip > 0 { "$name  ›  …" } else { name.clone() }
-            link(mut v, "c$k", label, 11.0 * std.num.min(k, 5u64).to_f32(), w, up == pid, up)
+        if !past { ending(a, mut v, pr, if total is .Some(t) { t.below } else { 0 }, w) }
+        else if ended { gap(mut v, "ge", 4.0); v.text("gone", "It has ended since.", style(mut v, 11.5, ui.FACE_MEDIUM, 0.82)) }
+        gap(mut v, "gl", 4.0)
+        links(a, mut v, w, ended)
+        if !ports.is_empty() || !why.is_empty() { gap(mut v, "gt", 4.0) }
+        told(mut v, "ports", ports, w)
+        told(mut v, "why", why, w)
+        if links_n > 0 {
+            gap(mut v, "g1", 6.0)
+            v.text("belongs", "Belongs to", style(mut v, 11.0, ui.FACE_SEMIBOLD, 0.55))
+            gap(mut v, "g2", 3.0)
+            // A long chain keeps its root and its end.
+            let skip = n - links_n
+            for k in 0..links_n {
+                let at = if k == 0 { 0 } else { k + skip }
+                let up = chain[at]
+                let name = if a.find(up) is .Some(j) { a.snap.procs[j].name.clone() } else { "PID $up" }
+                let label = if k == 0 && skip > 0 { "$name  ›  …" } else { name.clone() }
+                link(mut v, "c$k", label, 11.0 * std.num.min(k, 5u64).to_f32(), w, up == pid, up)
+            }
         }
-        }
-        if elsewhere {
+        if show_by {
             gap(mut v, "g3", 5.0)
             v.row("launched", ui.Box { w: .Fixed(w), h: .Fixed(21.0), align: .Center, gap: 2.0 }) { mut v =>
                 v.text("by", "Launched by", style(mut v, 11.0, ui.FACE_SEMIBOLD, 0.55))
@@ -1264,7 +1803,6 @@ priv fn detail(a: App, mut v: ui.View<Msg>, i: u64, w: f32, room: f32) {
             let all = if total is .Some(t) { t.flow[at] } else { pr.flow[at] }
             pair(mut v, "x$k", title, (flow_text(at, pr.flow[at]), flow_text(at, all)), w)
         }
-        let f = ui.Font.sized(11.0, ui.FACE_REGULAR)
         if show_path {
             gap(mut v, "g5", 7.0)
             v.text("path", fit(mut v, path, w, f, true), style(mut v, 11.0, ui.FACE_REGULAR, 0.62))

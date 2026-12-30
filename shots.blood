@@ -1,23 +1,28 @@
 /// Draws made-up readings without a window, for pictures: `nabz --render SCENE` writes one frame
 /// to stdout as raw BGRA, twice the size in points. Nothing is read from the machine.
 /// `nabz --render default | ffmpeg -f rawvideo -pix_fmt bgra -s 2480x1640 -i - default.png`
+/// `nabz --render SCENE small` draws it in the smallest window, 1920x1280 pixels.
 namespace nabz.shots
 
-priv const SCENES: str = "settings keys asking default tree picked search busy small memory disk network battery ending stuck"
+priv const SCENES: str = "settings settings-other keys asking default tree picked search busy small memory disk network battery ending stuck names port marked rewound rewound-disk aim details desk desk-none desk-asked night night-power news tremble fresh"
 priv const GB: u64 = 1073741824
 priv const MB: u64 = 1048576
 
 priv const BROWSER: u32 = 410
 priv const COMPILER: u32 = 431
 priv const PROCS: u64 = 1059
+/// The made-up moment, and when the made-up processes began.
+priv const NOW_S: u64 = 1_767_090_600
+priv const STARTED_US: u64 = 1_767_079_080_000_000
 
 pub fn run(args: [str]) -> u8 needs { ui.WindowHost, nabz.Skin, std.sys.Stdio } {
     let scene = if args.len > 0 { args[0].clone() } else { "default" }
     if !std.text.contains(SCENES, scene) {
-        std.sys.Stdio.eprintln("usage: nabz --render SCENE, one of: $SCENES")
+        std.sys.Stdio.eprintln("usage: nabz --render SCENE [small], one of: $SCENES")
         return 2
     }
-    let (w, h) = if scene == "small" || scene == "keys" { (960.0f32, 640.0f32) } else { (1240.0f32, 820.0f32) }
+    let small = scene == "small" || scene == "keys" || (args.len > 1 && args[1] == "small")
+    let (w, h) = if small { (960.0f32, 640.0f32) } else { (1240.0f32, 820.0f32) }
     let sh = ui.Window.open(w, h, "Nabz", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless)
     if !sh.is_open() { return 3 }
     defer sh.close()
@@ -26,7 +31,6 @@ pub fn run(args: [str]) -> u8 needs { ui.WindowHost, nabz.Skin, std.sys.Stdio } 
     app.liquid = nabz.dress(sh)
     if std.os.target_os() == 1 && !app.liquid { std.sys.Stdio.eprintln("nabz: the shaders do not compile"); return 6 }
     stage(mut app, scene)
-    if scene == "settings" { app.act(.Sheet(.Settings)) } else if scene == "keys" { app.act(.Sheet(.Keys)); }
     render(mut app, mut sh, w, h)
 }
 
@@ -34,7 +38,7 @@ pub fn run(args: [str]) -> u8 needs { ui.WindowHost, nabz.Skin, std.sys.Stdio } 
 priv fn chance(seed: u64) -> u64 { (seed % 100000 * 48271 + 12820163) % 2147483647 }
 
 priv fn proc(mut all: Vec<nabz.Proc>, pid: u32, ppid: u32, resp: u32, name: str, cpu: f32, mem: u64, role: u32, flags: u32, threads: u32) {
-    all.push(nabz.Proc { pid, ppid, resp, uid: 501, start_us: 1, cpu, mem: mem * MB, threads, flags, role, name: name.clone() })
+    all.push(nabz.Proc { pid, ppid, resp, uid: 501, start_us: STARTED_US, cpu, mem: mem * MB, threads, flags, role, name: name.clone() })
 }
 
 priv fn processes(busy: bool) -> Vec<nabz.Proc> {
@@ -84,6 +88,8 @@ priv fn processes(busy: bool) -> Vec<nabz.Proc> {
     proc(mut all, 960, 1, 960, "mds_stores", 17.9 * heat, 233, 0, rough, 8)
     proc(mut all, 961, 1, 961, "kernelmanagerd", 0.0, 0, 0, nabz.COARSE, 8)
     proc(mut all, 962, 1, 962, "trustd", 1.2, 27, 0, 1, 8)
+    proc(mut all, 970, 1, 970, "Preview", 0.0, 212, 0, app, 8)
+    proc(mut all, 980, 1, 980, "photoanalysisd", 0.0, 96, 0, 1, 8)
 
     let daemons = ["cfprefsd", "distnoted", "mdworker_shared", "lsd", "secinitd", "tccd", "knowledge-agent", "cloudd", "sharingd", "bird", "rapportd", "nsurlsessiond", "containermanagerd", "logd", "notifyd", "powerd", "coreaudiod", "bluetoothd", "airportd", "usernoted"]
     let n: u32 = 2000
@@ -121,26 +127,171 @@ priv fn readings(busy: bool) -> nabz.Snapshot {
         let r = chance(procs[i].pid.to_u64())
         procs[i].flow = [c * 9.0e3 * (r % 5).to_f32(), c * 2.1e4 * (r % 4).to_f32(), c * 6.0e4 * (r % 3).to_f32(), c * 1.4e4 * (r % 7).to_f32(), c * 0.021]
     }
-    nabz.Snapshot { system, loads, kinds, procs, flow: [3.4e6f32, 11.8e6, 8.6e6, 1.9e6, system.watts] }
+    let s = nabz.Snapshot { system, loads, kinds, procs, flow: [3.4e6f32, 11.8e6, 8.6e6, 1.9e6, system.watts], at_s: NOW_S, zone_s: 3600 }
+    // An ordinary desktop: 2,640 a second.
+    wake(mut s, 440.0)
+    s
+}
+
+priv fn index_of(procs: [nabz.Proc], pid: u32) -> u64 {
+    for i in 0..procs.len { if procs[i].pid == pid { return i } }
+    0
+}
+
+priv fn listen(mut p: nabz.Proc, ports: [u32], count: u32) {
+    for i in 0..ports.len { p.ports.push(ports[i]) }
+    p.port_count = count
+}
+
+/// What some of them serve, and which keep the Mac awake.
+priv fn serve(mut s: nabz.Snapshot) {
+    let procs = s.procs.view_of()
+    let shop = index_of(procs, 604)
+    let pack = index_of(procs, 605)
+    let zed = index_of(procs, 702)
+    let music = index_of(procs, 800)
+    s.procs[shop].label = "my-shop"
+    listen(mut s.procs[shop], [3000, 8080], 2)
+    s.procs[shop].ports_any = 2
+    s.procs[shop].flags |= nabz.AWAKE
+    s.procs[pack].label = "my-shop"
+    listen(mut s.procs[pack], [5173], 1)
+    s.procs[zed].label = "nabz"
+    s.procs[music].flags |= nabz.AWAKE
+}
+
+/// Five processes waking the Mac, `each` times a second apiece and the first twice that.
+priv fn wake(mut s: nabz.Snapshot, each: f32) {
+    let pids = [604u32, 605, 701, 411, 424]
+    for k in 0..pids.len {
+        let i = index_of(s.procs.view_of(), pids[k])
+        s.procs[i].wakes = each * (if k == 0 { 2.0 } else { 1.0 })
+    }
+}
+
+/// The longest names and most words a row can have.
+priv fn crowd(mut s: nabz.Snapshot) {
+    let app = nabz.MEASURED | nabz.APP
+    // Above the made-up daemons' pids, which start at 2000.
+    proc(mut s.procs, 9000, 1, 9000, "Visual Studio Code Insiders for Very Large Workspaces", 93.0, 2210, 0, app | nabz.AWAKE, 40)
+    let last = s.procs.len() - 1
+    listen(mut s.procs[last], [65535], 8)
+    for i in 0..12u32 { proc(mut s.procs, 9100 + i, 9000, 9000, "Code Helper (Plugin)", 0.2, 80, 1, 1, 8) }
+    proc(mut s.procs, 9200, 603, 600, "python3", 88.0, 402, 0, 1, 8)
+    let py = s.procs.len() - 1
+    s.procs[py].label = "quarterly-revenue-forecasting-service"
+    listen(mut s.procs[py], [8000], 3)
+    s.procs[py].flags |= nabz.AWAKE
+}
+
+/// A build that ran a while ago and has ended since.
+priv fn old_build(mut s: nabz.Snapshot) {
+    proc(mut s.procs, 620, 603, 600, "cargo", 61.0, 320, 0, 1, 8)
+    proc(mut s.procs, 621, 620, 600, "rustc", 188.0, 940, 0, 1, 12)
+}
+
+/// So many readings, two seconds apart, so there is a past to look back into.
+priv fn record(mut a: nabz.App, n: u64) {
+    for k in 0..n {
+        let s = readings(false)
+        serve(mut s)
+        s.at_s = NOW_S - (n - 1 - k) * 2
+        if k + 40 < n {
+            old_build(mut s)
+            for i in 0..s.loads.len() { s.loads[i] = std.num.min(s.loads[i] * 1.5, 1.0) }
+        }
+        a.take(move s)
+    }
+}
+
+/// The same processes ten minutes later: work done, memory moved, a few come and gone.
+priv fn ten_later(mut a: nabz.App) {
+    let s = readings(false)
+    serve(mut s)
+    s.at_s = NOW_S + 600
+    for i in 0..s.procs.len() {
+        let pid = s.procs[i].pid
+        let r = chance(pid.to_u64() * 3 + 1)
+        s.procs[i].cpu_ns = (s.procs[i].cpu.to_f64() * 6.0e9).to_u64()
+        let mem = s.procs[i].mem
+        // One in four gave some back.
+        if pid < 2000 { s.procs[i].mem = if pid % 4 == 1 { mem - mem / 5 } else { mem + mem / (2 + r % 7) } }
+    }
+    s.system.mem_app += 1300 * MB
+    old_build(mut s)
+    let gone = index_of(s.procs.view_of(), 902)
+    let _ = try { s.procs.remove(gone)? } catch { std.NotFound { .. } => return }
+    a.take(move s)
+}
+
+priv fn desk_apps() -> [nabz.DeskApp; 6] {
+    let pids = [BROWSER, 600u32, 700, 800, 900, 970]
+    let unused = [2400u32, 5400, 2000, 11000, 7600, 3700]
+    let out = [nabz.DeskApp {}; 6]
+    for i in 0..pids.len { out[i] = nabz.DeskApp { pid: pids[i], unused_s: unused[i], start_us: STARTED_US } }
+    out
+}
+
+priv fn overnight(on_power: u32) -> nabz.Night {
+    let ran = [nabz.RawRan {}; 5]
+    ran[0] = nabz.RawRan { pid: 980, start_us: STARTED_US, cpu_ns: 742_000_000_000 }
+    ran[1] = nabz.RawRan { pid: 800, start_us: STARTED_US, cpu_ns: 96_000_000_000 }
+    ran[2] = nabz.RawRan { pid: BROWSER, start_us: STARTED_US, cpu_ns: 7_400_000_000 }
+    nabz.Night { slept_s: 27600, woke_us: 7, before: 84, after: 56, on_power, count: 3, ran }
+}
+
+/// The reading a scene starts from.
+priv fn first(scene: str, busy: bool) -> nabz.Snapshot {
+    let s = readings(busy)
+    match scene {
+        // Far past what a desktop does on its own.
+        "tremble" => { wake(mut s, 1800.0) }
+        "names" | "port" => {
+            serve(mut s)
+            crowd(mut s)
+            // The longest name wakes the Mac most.
+            let long = index_of(s.procs.view_of(), 9000)
+            s.procs[long].wakes = 1500.0
+        }
+        "details" | "picked" | "battery" | "marked" | "news" | "aim" => { serve(mut s) }
+        "desk" | "desk-asked" => {
+            serve(mut s)
+            // Of the apps only Zed is at work; the rest of the Mac goes on as usual.
+            for i in 0..s.procs.len() {
+                let owner = s.procs[i].resp
+                if owner == BROWSER || owner == 600 || owner == 800 || owner == 900 || owner == 970 { s.procs[i].cpu *= 0.005 }
+                if owner == 700 { s.procs[i].cpu = if s.procs[i].pid == 701 { 14.0 } else { 0.0 } }
+            }
+        }
+        _ => {}
+    }
+    s
+}
+
+/// Made-up graphs of `n` readings, the newest of ten minutes of them.
+priv fn draw_past(mut a: nabz.App, busy: bool, n: u64 = nabz.HISTORY) {
+    a.cpu_past.clear()
+    a.press_past.clear()
+    a.flow_past.clear()
+    for i in nabz.HISTORY - n..nabz.HISTORY {
+        let t = i.to_f32()
+        let wobble = std.f32.sin(t * 0.07) * 0.09 + std.f32.sin(t * 0.22) * 0.04 + std.f32.sin(t * 0.53) * 0.02
+        let rise: f32 = if busy && i > 265 { std.num.min((t - 265.0) * 0.04, 0.5) } else { 0.0 }
+        a.cpu_past.push(std.num.clamp(a.cpu + wobble + rise - (if busy { 0.5 } else { 0.0 }), 0.02, 1.0))
+        a.press_past.push(std.num.clamp(a.press - 0.06 + t * 0.0007 + std.f32.sin(t * 0.09) * 0.02 - (if busy { (300.0 - t) * 0.002 } else { 0.0 }), 0.0, 1.0))
+        let burst: f32 = (chance(i * 7 + 3) % 100).to_f32() / 100.0
+        let big: f32 = if i % 17 < 4 { 6.0 } else { 0.4 }
+        a.flow_past.push([burst * big * 1.0e6, (1.0 - burst) * big * 2.4e6, burst * big * 1.7e6, (1.0 - burst) * 5.0e5, a.snap.flow[4] + wobble * 30.0])
+    }
 }
 
 /// Puts the app in the state of a scene, with its liquid at rest.
 priv fn stage(mut a: nabz.App, scene: str) {
     let busy = scene == "busy"
-    a.take(readings(busy))
-    a.cpu_past.clear()
-    a.press_past.clear()
-    a.flow_past.clear()
-    for i in 0..nabz.HISTORY {
-        let t = i.to_f32()
-        let wobble = std.f32.sin(t * 0.23) * 0.09 + std.f32.sin(t * 0.71) * 0.04 + std.f32.sin(t * 1.37) * 0.02
-        let rise: f32 = if busy && i > 55 { std.num.min((t - 55.0) * 0.04, 0.5) } else { 0.0 }
-        a.cpu_past.push(std.num.clamp(a.cpu + wobble + rise - (if busy { 0.5 } else { 0.0 }), 0.02, 1.0))
-        a.press_past.push(std.num.clamp(a.press - 0.06 + t * 0.0007 + std.f32.sin(t * 0.09) * 0.02 - (if busy { (90.0 - t) * 0.005 } else { 0.0 }), 0.0, 1.0))
-        let burst: f32 = (chance(i * 7 + 3) % 100).to_f32() / 100.0
-        let big: f32 = if i % 17 < 4 { 6.0 } else { 0.4 }
-        a.flow_past.push([burst * big * 1.0e6, (1.0 - burst) * big * 2.4e6, burst * big * 1.7e6, (1.0 - burst) * 5.0e5, a.snap.flow[4] + wobble * 30.0])
-    }
+    // Just after launch there are only a few readings.
+    let kept: u64 = if scene == "fresh" { 8 } else { nabz.HISTORY }
+    if std.text.contains(scene, "rewound") || scene == "fresh" { record(mut a, kept) } else { a.take(first(scene, busy)) }
+    draw_past(mut a, busy, kept)
     for i in 0..a.vessels.len() {
         let v = a.vessels[i]
         v.level = v.goal
@@ -150,7 +301,7 @@ priv fn stage(mut a: nabz.App, scene: str) {
     a.shown_cpu = a.cpu
     a.shown_mem = a.used().to_f64()
     a.shown_press = a.press
-    match scene { "memory" | "busy" => a.act(.Look(.Memory)), "disk" => a.act(.Look(.Disk)), "network" | "stuck" => a.act(.Look(.Network)), "battery" => a.act(.Look(.Battery)), _ => {} }
+    match scene { "memory" | "busy" => a.act(.Look(.Memory)), "disk" | "rewound-disk" => a.act(.Look(.Disk)), "network" | "stuck" => a.act(.Look(.Network)), "battery" => a.act(.Look(.Battery)), _ => {} }
     a.time = 2.6
     if scene == "tree" || scene == "picked" || scene == "small" {
         a.act(.Toggle(BROWSER))
@@ -159,6 +310,7 @@ priv fn stage(mut a: nabz.App, scene: str) {
         a.act(.Pick(COMPILER))
         a.detail = nabz.Detail {
             pid: COMPILER
+            start_us: STARTED_US
             path: "/System/Library/Frameworks/Metal.framework/Versions/A/XPCServices/MTLCompilerService.xpc/Contents/MacOS/MTLCompilerService"
             args: "MTLCompilerService --bundle-identifier com.example.ardia.helper.renderer --compiler-version 32023.404 --language-version 3.2"
         }
@@ -170,6 +322,54 @@ priv fn stage(mut a: nabz.App, scene: str) {
         if scene == "stuck" { a.act(.EndNow(false)); a.sent(0); a.watch(true, 4.0); a.ending.helpers = [(701, 1), (702, 1)]; a.act(.EndHelpers) }
     }
     if scene == "search" { a.act(.Search("helper")) }
+    match scene {
+        "settings" => a.act(.Sheet(.Settings))
+        "settings-other" => {
+            // Every row on its last answer, and macOS still to allow the login item.
+            a.act(.Sheet(.Settings))
+            a.settings = nabz.Settings { bar: .Vial, bar_pace: 3, stay_live: true, still: true, quit_on_close: true, news: true }
+            a.pace = 2
+            a.login = 2
+        }
+        "keys" => a.act(.Sheet(.Keys))
+        "names" => { for pid in [600u32, 601, 602, 603, 604] { a.act(.Toggle(pid)) } }
+        "port" => a.act(.Search(":80"))
+        "marked" => {
+            a.act(.Mark)
+            ten_later(mut a)
+            draw_past(mut a, false)
+            a.settle()
+            a.act(.Toggle(BROWSER))
+        }
+        "rewound" | "rewound-disk" => {
+            for pid in [600u32, 601, 602, 603, 620] { a.act(.Toggle(pid)) }
+            a.act(.Seek(0.62))
+        }
+        "aim" => a.aim = .Some(110)
+        "details" => {
+            a.act(.Reveal(604))
+            a.detail = nabz.Detail {
+                pid: 604, start_us: STARTED_US
+                path: "/opt/homebrew/Cellar/node/24.1.0/bin/node"
+                args: "node node_modules/.bin/vite --host --port 3000"
+                awake: "A development server is running"
+            }
+        }
+        "desk" | "desk-asked" => {
+            let apps = desk_apps()
+            a.desk_arrived(apps)
+            a.act(.Sheet(.Desk))
+            a.act(.DeskTick(900))
+            a.act(.DeskTick(970))
+            if scene == "desk-asked" { a.act(.DeskQuit) }
+        }
+        "desk-none" => a.act(.Sheet(.Desk))
+        "night" => a.night_arrived(overnight(0))
+        "night-power" => a.night_arrived(overnight(1))
+        "news" => a.news = "0.3.0"
+        "tremble" => a.shake.age = 0.43
+        _ => {}
+    }
 }
 
 priv fn render(mut app: nabz.App, mut sh: ui.Window, w: f32, h: f32) -> u8 needs { ui.WindowHost, std.sys.Stdio } {

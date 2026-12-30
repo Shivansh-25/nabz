@@ -1,7 +1,8 @@
 # Nabz
 
 An activity monitor for macOS: every core, memory pressure, disk, network, battery, and a
-process tree that puts helpers under the app that owns them. It can also end a process.
+process tree that puts helpers under the app that owns them. It names your dev servers and their
+ports, goes back in time, and can end a process.
 Written in Blood.
 
 ![Nabz showing 15 cores, the vitals and the process tree, with made-up data](docs/nabz.png)
@@ -49,7 +50,7 @@ Needs Blood 0.0.26 and Apple's command line tools.
     scripts/dmg.sh         # dist/Nabz-<version>.dmg and its checksum, from that app
     blood check . && blood test .
 
-`native/sampler_test.c` and `native/end_test.m` test the native parts. Each says how to build it.
+`native/sampler_test.c`, `native/end_test.m` and `native/life_test.m` test the native parts. Each says how to build it.
 
 ## The five vitals
 
@@ -66,6 +67,18 @@ Click a tile, or press 1 to 5. The graph, the facts and the list all switch to i
 Memory pressure is the share of memory macOS could not hand out right now. Normal, Warning and
 Critical are macOS's own verdict.
 
+## What else it does
+
+- **Names and ports.** `node` says which project it runs: `node my-shop :3000`. Search `:3000` to find who has a port.
+- **Rewind.** Drag the graph, or press `H` and `L`. The whole window shows that moment, back to 300 readings
+  (10 minutes at 2 s). Esc returns. Nothing can be ended while you look at the past.
+- **Mark.** Press `m`, do something, and see CPU time and memory since then, with what is new.
+- **Awake.** A process that keeps the Mac from sleeping says so. Pick it to read why.
+- **Clear the desk.** Lists apps you have not used for 30 minutes and asks the ones you tick to quit, never by force.
+- **Overnight.** After an hour or more asleep, a card says what ran and how far the battery fell, if that was worth telling.
+- **Tremble.** The liquid shivers when your apps wake the Mac more than 3,000 times a second.
+- **New versions.** Off unless you turn it on. Then Nabz asks GitHub once a day and links to the page. It downloads nothing.
+
 ## Keys
 
 Press `?` for this list in the app. The arrows, Return and Cmd+Delete work too.
@@ -78,9 +91,14 @@ Press `?` for this list in the app. The arrows, Return and Cmd+Delete work too.
 | `l` `h` | open and go in, close and go out |
 | `E` | expand all, or collapse all |
 | `/` | search; Return keeps the result, Esc clears it |
+| `:` | search by port |
+| `H` `L` | earlier, later |
+| `m` | mark, and end the mark |
+| `o` | open its port in the browser, or show it in Finder |
+| `yy` `yp` `yc` | copy path, PID, command |
 | `dd` | ask to end the picked row, then `y` or `n` |
 | `1` to `5` | the tiles |
-| `p` | pause |
+| `p` | pause; back to live when looking at the past |
 | `Cmd ,` | settings |
 
 ## Settings
@@ -91,11 +109,12 @@ Press `?` for this list in the app. The arrows, Return and Cmd+Delete work too.
 |---|---|
 | Open at login | Off, On: starts in the menu bar, without a window |
 | Closing the window | Hides, Quits |
-| Menu bar | Both, CPU, Mem, Dot (no figures) |
+| Menu bar | Both, CPU, Mem, Vial (no figures) |
 | Menu bar refresh | 5 s; also 2, 10 or 30 s |
 | Window refresh | 2 s; also 1 or 5 s |
 | While you use other apps | Rest, Live: keeps your pace and the animation, for more memory and CPU |
 | Liquid | Moves, Still |
+| New versions | Off, Tell me: asks GitHub once a day |
 
 View, tile and sorting are remembered without asking.
 
@@ -110,8 +129,8 @@ Nabz refuses to end itself, other users' processes, and those your login session
 
 ## Menu bar and resting
 
-The menu bar shows CPU and memory in use for as long as Nabz runs, and a dot for memory pressure:
-green is normal, yellow high, red critical. Its menu has both with a level, shows what memory is made of
+The menu bar shows CPU and memory in use for as long as Nabz runs, and a small vial for memory pressure.
+It turns red from 65%, or when macOS calls the pressure high. Its menu has both with a level, shows what memory is made of
 and how much is swapped to disk,
 and the three apps using most of each; click one to see it in the window. Closing the window (red button, Cmd+W) leaves Nabz there,
 unless you chose Quits. Cmd+Q always quits.
@@ -131,6 +150,8 @@ The order holds still while the pointer is over the list.
 
 ## Limits
 
+- Project names, ports and wake-ups are only known for your own processes.
+- Rewind, Mark and the desk start counting when Nabz starts. Nothing is kept after it quits.
 - "–" means macOS will not tell. Disk use and CPU power are only known for your own processes.
 - Per-process network covers open connections. Very short ones can be missed.
 - CPU power leaves out the screen, graphics and radios, so it is far below the whole Mac's.

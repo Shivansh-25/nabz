@@ -1,0 +1,659 @@
+namespace nabz
+
+// ---- made-up machines ----
+
+priv fn one(pid: u32, name: str, cpu: f32 = 0.0, mem: u64 = 0, resp: u32 = 0, flags: u32 = MEASURED) -> Proc {
+    Proc { pid, ppid: 1, resp: if resp == 0 { pid } else { resp }, start_us: pid.to_u64() * 1000, name: name.clone(), cpu, mem, flags }
+}
+
+priv fn listening(move p: Proc, ports: [u32], label: str = "") -> Proc {
+    for x in ports { p.ports.push(x) }
+    p.port_count = p.ports.len().to_u32()
+    p.label = label.clone()
+    p
+}
+
+priv fn reading(at_s: u64, move procs: Vec<Proc>) -> Snapshot {
+    Snapshot { loads: [0.2, 0.4], kinds: ["", ""], at_s, zone_s: 0, system: System { mem_total: 16 << 30, mem_app: 4 << 30, available: 60, battery: 1 }, procs: move procs }
+}
+
+priv fn model() -> App {
+    let a = App {}
+    let none: std.Set<u32> = std.Set.new()
+    a.open = none
+    a
+}
+
+priv fn pids(a: App) -> str {
+    let out = ""
+    for r in a.rows {
+        if out != "" { out.push(" ") }
+        out.push("${r.pid}")
+    }
+    out
+}
+
+priv fn line_of(a: App, pid: u32) -> Row {
+    for r in a.rows { if r.pid == pid { return r } }
+    Row { ix: 0, pid: 0 }
+}
+
+/// A key as the window binds it.
+priv fn press(mut a: App, c: u32) { if c == 'p' { a.act(.Pause) } else { a.act(.Vim(c)) } }
+
+priv fn type_keys(mut a: App, s: str) { for c in s.chars() { press(mut a, c) } }
+
+// ---- search ----
+
+priv fn servers() -> Snapshot {
+    reading(1000, [
+        listening(one(10, "node", 3.0, 100), [3000, 8080], "my-shop"),
+        listening(one(20, "python", 9.0, 50), [8000]),
+        one(30, "Editor", 1.0, 900),
+        listening(one(40, "postgres", 0.5, 70), [5432]),
+        listening(one(3000, "mds", 2.0, 10), []),
+    ])
+}
+
+test "a colon searches ports only, flat, lowest port first, and says which port to show" {
+    let a = model()
+    a.take(servers())
+    a.act(.Search(":"))
+    assert pids(a) == "10 40 20" && line_of(a, 10).port == 3000 && line_of(a, 10).kids == 0
+    // ":80" matches the beginning: 8080 and 8000, not 3000.
+    a.act(.Search(":80"))
+    assert pids(a) == "20 10" && line_of(a, 10).port == 8080 && line_of(a, 20).port == 8000
+    a.act(.Search(":30"))
+    assert pids(a) == "10" && line_of(a, 10).port == 3000
+    a.act(.Search(":1"))
+    assert a.rows.len() == 0
+}
+
+test "a plain search finds labels, and a whole number finds a PID or a port" {
+    let a = model()
+    a.take(servers())
+    a.act(.Search("my-sh"))
+    assert pids(a) == "10"
+    // 3000 is a PID here and a port there.
+    a.act(.Search("3000"))
+    assert a.rows.len() == 2 && line_of(a, 10).port == 3000 && line_of(a, 3000).pid == 3000
+    // Part of a port number is no match without the colon.
+    a.act(.Search("300"))
+    assert a.rows.len() == 0
+    a.act(.Search(""))
+    assert line_of(a, 10).port == 3000 && line_of(a, 30).port == 0
+}
+
+// ---- the menu ----
+
+/// A terminal at pid 100 whose figure is its own plus a shell and, under that, a program.
+priv fn terminal(own: f32, program: f32) -> Snapshot {
+    let shell = one(101, "zsh", 0.0, 1, 100)
+    shell.ppid = 100
+    let node = listening(one(102, "node", program, 2, 100), [], "my-shop")
+    node.ppid = 101
+    reading(1000, [one(100, "Ghostty", own, 3, 100, MEASURED | APP), move shell, move node])
+}
+
+test "the menu names the program that makes up most of an app's figure" {
+    let a = model()
+    a.take(terminal(35.0, 65.0))
+    let m = a.menu_plan()
+    // Through the shell to node, and the window loop says it is not one of Ghostty's own.
+    assert m.cpu.len() == 1 && m.cpu[0].pid == 100 && m.cpu[0].kid == 102
+    m.cpu[0].outside = true
+    let t = a.menu_words(false, m)
+    assert std.text.contains(t, "\n100\tnode · my-shop\t65.0%\tin Ghostty\t")
+    assert m.target(100) == 100
+    // One of the app's own helpers stays the app.
+    assert std.text.contains(a.menu_text(false), "\n100\tGhostty\t${percent_text(100.0)}")
+    // 55 of 100 is not most.
+    a.take(terminal(45.0, 55.0))
+    assert a.menu_plan().cpu[0].kid == 0
+}
+
+test "the menu's click goes to the program only when every row of the app showed one" {
+    let a = model()
+    a.take(terminal(0.0, 100.0))
+    let m = a.menu_plan()
+    assert m.cpu[0].kid == 102 && m.mem[0].kid == 0
+    m.cpu[0].outside = true
+    // Under memory the app holds most itself.
+    assert m.target(100) == 100
+}
+
+test "the menu has at most two status lines, then Clear the desk" {
+    let a = model()
+    let procs: Vec<Proc> = [one(50, "Zoom", 1.0, 5, 50, MEASURED | APP | AWAKE), one(60, "Music", 0.0, 5, 60, MEASURED | APP | AWAKE)]
+    a.take(reading(1000, move procs))
+    a.night_arrived(Night { woke_us: 7, slept_s: 27600, before: 84, after: 56 })
+    a.news = "0.3"
+    a.desk_arrived([DeskApp { pid: 50, unused_s: 2000, start_us: 50000 }])
+    let t = a.menu_text(false)
+    assert std.text.contains(t, "\nstatus\t50\tKept awake by Zoom +1\t")
+    assert std.text.contains(t, "\nstatus\t4294967294\tSlept 7 h 40 min, battery 84% to 56%\t")
+    assert !std.text.contains(t, "Nabz 0.3 is out")
+    assert std.text.ends_with(t, "\nstatus\t4294967293\tClear the desk…\tApps unused for 30 min or more\t")
+    a.act(.DismissNight)
+    assert std.text.contains(a.menu_text(false), "Nabz 0.3 is out") && a.menu_stale
+    // Plugged in, nobody needs to hear who keeps it awake.
+    let plugged = reading(1002, [one(50, "Zoom", 1.0, 5, 50, MEASURED | APP | AWAKE)])
+    plugged.system.battery = 2
+    a.take(move plugged)
+    assert !std.text.contains(a.menu_text(false), "Kept awake")
+}
+
+// ---- rewind ----
+
+/// Reading `n`: pid 7 gets busier, pid 8 keeps still, and pid 9 is another process from reading 5 on.
+priv fn step(n: u64) -> Snapshot {
+    let nine = one(9, if n < 5 { "old" } else { "new" }, 1.0, 1 << 20)
+    nine.start_us = if n < 5 { 1 } else { 2 }
+    let s = reading(1000 + n, [one(7, "busy", n.to_f32(), (n + 1) << 24), one(8, "quiet", 0.0, 1 << 20), move nine])
+    s.loads = [(n.to_f32() / 100.0), 0.0]
+    s
+}
+
+priv fn watched(n: u64) -> App {
+    let a = model()
+    for i in 0..n { a.take(step(i)) }
+    a
+}
+
+test "a past reading comes back through the same fields, and stays while new ones arrive" {
+    let a = watched(10)
+    a.act(.Back(7))
+    assert a.mode() == .Rewound && a.snap.at_s == 1002 && a.live().at_s == 1009
+    assert a.rewind_words() == "00:16:42 · 7 s ago"
+    let i = a.find(7) ?? 999
+    assert (a.snap.procs[i].cpu - 2.0).abs() < 0.11 && a.snap.procs[i].mem == 3 << 24
+    assert (a.vessels[0].level - 0.02).abs() < 0.005 && a.cpu < 0.02
+    assert a.snap.procs[a.find(9) ?? 999].name == "old"
+    // The same pid is another process now, so this one has ended.
+    assert a.has_ended(9) && !a.has_ended(7) && line_of(a, 9).ended
+    let order = pids(a)
+    for n in 10..20u64 { a.take(step(n)) }
+    assert a.snap.at_s == 1002 && a.live().at_s == 1019 && pids(a) == order && a.tape.len() == 20
+    assert a.rewind_words() == "00:16:42 · 17 s ago" && a.back() == .Some(17u64)
+    a.act(.Back(-1))
+    assert a.snap.at_s == 1003
+    a.act(.Live)
+    assert a.mode() == .Live && a.snap.at_s == 1019 && !a.has_ended(9) && a.rewind_words() == ""
+    a.act(.Back(-1))
+    assert a.mode() == .Live
+}
+
+test "every reading rebuilds as it was, with processes coming, going and changing" {
+    let t = Tape {}
+    let made: Vec<Snapshot> = []
+    for n in 0..40u64 {
+        let procs: Vec<Proc> = []
+        for k in 0..30u32 {
+            if (k.to_u64() + n) % 7 == 0 { continue() }
+            let p = one(100 + k, "p$k", ((k.to_u64() * n) % 50).to_f32() / 2.0, (((k.to_u64() + n / 3) % 9) + 1) << 20)
+            p.threads = ((n / 4) % 3).to_u32()
+            p.flow[0] = if k % 3 == 0 { (n * 1000).to_f32() } else { UNKNOWN }
+            // A new name is a new process.
+            if k == 5 && n > 20 { p.name = "renamed" }
+            if k == 6 { p = listening(move p, [3000 + (n / 10).to_u32()], "shop") }
+            procs.push(move p)
+        }
+        let s = reading(n, move procs)
+        made.push(s.clone())
+        t.push(s)
+    }
+    assert t.len() == 40
+    for n in 0..40u64 {
+        let back = t.rebuild(n)
+        let want: view Snapshot = made[n]
+        assert back.at_s == n && back.procs.len() == want.procs.len()
+        for i in 0..want.procs.len() {
+            let w: view Proc = want.procs[i]
+            let found = false
+            for p in back.procs {
+                if p.pid != w.pid { continue }
+                found = true
+                assert p.name == w.name && p.label == w.label && p.start_us == w.start_us && p.threads == w.threads && p.flags == w.flags
+                assert (p.cpu - w.cpu).abs() <= 0.06 && p.mem == w.mem && p.port_count == w.port_count
+                for k in 0..p.ports.len() { assert p.ports[k] == w.ports[k] }
+                if w.flow[0] < 0.0 { assert p.flow[0] == UNKNOWN } else { assert (p.flow[0] - w.flow[0]).abs() <= w.flow[0] * 0.005 }
+            }
+            assert found
+        }
+    }
+}
+
+test "the graph and the tape hold the same readings, and dragging is exact" {
+    let a = model()
+    for n in 0..310u64 { a.take(step(n)) }
+    assert a.tape.len() == HISTORY && a.cpu_past.len() == HISTORY
+    for back in [0u64, 1, 150, HISTORY - 1] {
+        let (x0, x1) = place_x(back, a.span())
+        a.act(.Seek((x0 + x1) / 2.0))
+        assert a.snap.at_s == 1309 - back && a.back() == .Some(back)
+    }
+    a.act(.Seek(1.0))
+    assert a.mode() == .Live
+    a.act(.Seek(-3.0))
+    assert a.snap.at_s == 1010
+}
+
+test "a graph has as many places as readings, 90 at least, and dragging goes by the same number" {
+    for n in [8u64, 90, 200, 300] {
+        let a = model()
+        for k in 0..n { a.take(step(k)) }
+        let span = a.span()
+        assert span == std.num.max(n, SPARK) && a.cpu_past.len() == n
+        // The newest reading is at the right edge, whatever the number.
+        let (_, right) = place_x(0, span)
+        assert right == 1.0
+        for back in [0u64, 1, n / 2, n - 1] {
+            a.act(.Live)
+            let (x0, x1) = place_x(back, span)
+            a.act(.Seek((x0 + x1) / 2.0))
+            assert a.back() == .Some(back) && a.snap.at_s == 1000 + n - 1 - back
+        }
+        // Left of the oldest reading there is only the oldest.
+        a.act(.Seek(0.0))
+        assert a.back() == .Some(n - 1)
+        a.act(.Seek(1.0))
+        assert a.mode() == .Live
+    }
+}
+
+test "a reading that leaves the buffer stays on screen until the person moves" {
+    let a = model()
+    for n in 0..300u64 { a.take(step(n)) }
+    a.act(.Seek(0.0))
+    let held = a.snap.at_s
+    for n in 300..305u64 { a.take(step(n)) }
+    assert a.snap.at_s == held && a.back().is_none() && a.mode() == .Rewound
+    a.act(.Back(1))
+    assert a.snap.at_s == held + 5 && a.back() == .Some(299u64)
+    for n in 305..310u64 { a.take(step(n)) }
+    a.act(.Back(-1))
+    // Forward from a reading that is gone starts at the oldest too.
+    assert a.back() == .Some(299u64)
+}
+
+test "nothing from the past can be ended" {
+    let a = watched(10)
+    a.pick(7)
+    a.act(.End)
+    assert a.ending.stage == .Ask
+    // Going back takes the open question away.
+    a.act(.Back(3))
+    assert a.ending.stage == .Idle && a.picked == .Some(7)
+    a.act(.End)
+    assert a.ending.stage == .Idle && a.note == "Nothing in the past can be ended"
+    a.act(.EndRow(7))
+    a.act(.EndNow(false))
+    a.act(.EndNow(true))
+    type_keys(mut a, "ddy")
+    a.act(.DeskQuit)
+    assert a.ending.stage == .Idle && a.order.is_none() && a.todo.len() == 0
+}
+
+test "a request already sent is followed while looking back, without offering force" {
+    let a = watched(10)
+    a.pick(7)
+    a.act(.End)
+    a.act(.EndNow(false))
+    a.sent(0)
+    a.act(.Back(3))
+    a.watch(true, PATIENCE + 1.0)
+    assert a.ending.stage == .Idle && a.note == "busy is still open"
+}
+
+test "a pick does not pass to whoever inherits its pid" {
+    let a = watched(10)
+    a.act(.Back(8))
+    a.pick(9)
+    a.act(.Live)
+    assert a.picked.is_none()
+    a.pick(7)
+    a.act(.Back(8))
+    a.act(.Live)
+    assert a.picked == .Some(7)
+}
+
+// ---- mark ----
+
+test "mark: growth by pid and start time, new and ended counted, sorted by growth" {
+    let a = model()
+    let busy = one(1, "a", 50.0, 900 << 20)
+    busy.cpu_ns = 5_000_000_000
+    a.take(reading(100, [move busy, one(2, "b", 1.0, 100 << 20), one(3, "gone", 0.0, 10 << 20), one(4, "reused", 0.0, 500 << 20)]))
+    a.act(.Mark)
+    assert a.mode() == .Marked && a.since_words() == "Since 00:01: 0 new, 0 ended, –"
+    let was = one(1, "a", 50.0, 900 << 20)
+    was.cpu_ns = 6_000_000_000
+    let grew = one(2, "b", 1.0, 520 << 20)
+    grew.cpu_ns = 30_000_000_000
+    let heir = one(4, "heir", 0.0, 30 << 20)
+    heir.start_us = 99
+    heir.cpu_ns = 2_000_000_000
+    let child = one(5, "kid", 0.0, 7 << 20, 2)
+    child.ppid = 2
+    let s = reading(200, [move was, move grew, move heir, move child])
+    s.system.mem_app = (4 << 30) + (1 << 29)
+    a.take(move s)
+    assert a.since.new == 2 && a.since.ended == 2
+    assert a.since_words() == "Since 00:01: 2 new, 2 ended, +512 MB"
+    a.act(.OpenAll(false))
+    // Sorted by CPU time since the mark: b's 30 s first, not a's higher load now.
+    assert a.sort == .Cpu && pids(a) == "2 4 1"
+    let b = line_of(a, 2)
+    assert b.compares && (b.spent - 30.0).abs() < 0.01 && b.grew == 427 << 20 && !b.fresh
+    assert line_of(a, 4).fresh && line_of(a, 4).grew == 30 << 20
+    a.act(.Look(.Memory))
+    assert pids(a) == "2 4 1" && delta_text(line_of(a, 2).grew) == "+427 MB" && delta_text(line_of(a, 1).grew) == "–"
+    // The disk columns stay as they are.
+    a.act(.Look(.Disk))
+    assert !line_of(a, 2).compares && !a.compares()
+    a.act(.Mark)
+    assert a.mode() == .Live && a.since_words() == ""
+}
+
+test "mark and looking back are one at a time, and search works in each" {
+    let a = watched(10)
+    a.act(.Mark)
+    a.act(.Search("busy"))
+    assert pids(a) == "7" && a.mode() == .Marked
+    a.act(.Back(2))
+    assert a.mode() == .Rewound && !line_of(a, 7).compares
+    a.act(.Mark)
+    assert a.mode() == .Marked && a.snap.at_s == 1009
+    assert spent_text(0.0) == "–" && spent_text(3.25) == "3.3 s" && spent_text(185.0) == "3 min 5 s" && spent_text(3900.0) == "1 h 5 min"
+}
+
+// ---- rows ----
+
+test "a row drops awake, then the port, then the label, and only then shortens the name" {
+    // With their gaps: 68, 28, 58, 38 and 28, so 220 in all, beside a name 100 wide.
+    let all = Tail { kind: 60.0, below: 20.0, port: 50.0, awake: 30.0, state: 20.0 }
+    let t = all.within(320.0, 100.0, false)
+    assert t.awake == 30.0 && t.port == 50.0 && t.kind == 60.0
+    t = all.within(319.0, 100.0, false)
+    assert t.awake == 0.0 && t.port == 50.0 && t.kind == 60.0
+    t = all.within(281.0, 100.0, false)
+    assert t.awake == 0.0 && t.port == 0.0 && t.kind == 60.0
+    t = all.within(223.0, 100.0, false)
+    assert t.port == 0.0 && t.kind == 0.0 && t.below == 20.0 && t.state == 20.0
+    // A port search keeps the port, and the name gives way once label and awake are gone.
+    t = all.within(282.0, 100.0, true)
+    assert t.awake == 0.0 && t.port == 50.0 && t.kind == 60.0
+    t = all.within(200.0, 100.0, true)
+    assert t.port == 50.0 && t.kind == 0.0 && t.awake == 0.0
+}
+
+test "a closed row says something below it is new, an open one leaves it to the row itself" {
+    let app = one(10, "app", 1.0, 1 << 20, 10, MEASURED | APP)
+    let other = one(30, "other", 0.0, 1 << 20)
+    let a = model()
+    a.take(reading(100, [app.clone(), other.clone()]))
+    a.act(.Mark)
+    a.take(reading(200, [move app, one(20, "kid", 0.0, 1 << 20, 10), move other]))
+    assert line_of(a, 10).new_below && !line_of(a, 10).fresh && !line_of(a, 30).new_below
+    a.act(.Toggle(10))
+    assert !line_of(a, 10).new_below && line_of(a, 20).fresh
+    a.act(.Toggle(10))
+    a.act(.Mark)
+    assert !line_of(a, 10).new_below
+}
+
+// ---- Esc, keys, copying ----
+
+test "Esc takes one step a press" {
+    let a = watched(10)
+    a.act(.Mark)
+    a.act(.Search("busy"))
+    a.pick(7)
+    a.act(.Sheet(.Settings))
+    a.act(.End)
+    a.act(.ClearSearch)
+    assert a.ending.stage == .Idle && a.query == "busy" && a.sheet == .Settings
+    type_keys(mut a, "d")
+    a.act(.ClearSearch)
+    assert a.pending == 0 && a.query == "busy"
+    a.act(.ClearSearch)
+    assert a.query == "" && a.sheet == .Settings
+    a.act(.ClearSearch)
+    assert a.sheet == .None && a.picked == .Some(7)
+    a.act(.ClearSearch)
+    assert a.picked.is_none() && a.mode() == .Marked
+    a.act(.ClearSearch)
+    assert a.mode() == .Live
+    a.act(.Back(4))
+    a.act(.ClearSearch)
+    assert a.mode() == .Live
+}
+
+test "Esc in the search field leaves it first and keeps the text" {
+    let a = watched(10)
+    a.act(.Vim('/'))
+    a.act(.Search("busy"))
+    a.act(.SearchEsc)
+    assert a.focus == .List && a.query == "busy"
+    a.act(.ClearSearch)
+    assert a.query == ""
+}
+
+/// Every key the window binds to the model, Esc aside.
+priv const ALL_KEYS: str = "jkhlgGEd/?ynHL:mocp"
+
+test "every key with a question open, in every mode, ends nothing but by y" {
+    for mode in [Mode.Live, Mode.Rewound, Mode.Marked] {
+        for c in ALL_KEYS.chars() {
+            let a = watched(10)
+            if mode == .Marked { a.act(.Mark) }
+            a.pick(7)
+            a.act(.End)
+            // Looking back closes the question, so there it is open only in the sense that one was.
+            if mode == .Rewound { a.act(.Back(3)) }
+            press(mut a, c)
+            if mode != .Rewound && c == 'y' { assert a.order is .Some(o) && !o.force } else { assert a.order.is_none() }
+            if mode == .Rewound { assert a.ending.stage == .Idle }
+        }
+    }
+}
+
+test "with the offer to force open, no key forces" {
+    for c in ALL_KEYS.chars() {
+        let a = watched(10)
+        a.pick(7)
+        a.act(.End)
+        a.act(.EndNow(false))
+        a.sent(0)
+        a.watch(true, PATIENCE + 1.0)
+        assert a.ending.stage == .Stuck
+        press(mut a, c)
+        press(mut a, c)
+        assert a.order is .None
+    }
+}
+
+test "y copies when no question is open: path, PID, command line" {
+    let a = watched(10)
+    type_keys(mut a, "y")
+    assert a.pending == 0
+    a.pick(7)
+    type_keys(mut a, "y")
+    assert a.chord_words() == "Copy: y path, p PID, c command"
+    type_keys(mut a, "p")
+    assert a.note == "Copied the PID" && !a.paused && a.pending == 0
+    assert a.todo.len() == 1
+    if a.todo[0] is .Copy(text) { assert text == "7" } else { assert false }
+    a.todo.clear()
+    type_keys(mut a, "yy")
+    assert a.todo.len() == 1 && a.wanted is .Some(_)
+    a.detail_arrived(Detail { pid: 7, start_us: 7000, path: "/bin/busy", args: "busy -x" })
+    assert a.wanted.is_none() && a.note == "Copied the path" && a.todo.len() == 2
+    if a.todo[1] is .Copy(text) { assert text == "/bin/busy" } else { assert false }
+    a.todo.clear()
+    type_keys(mut a, "yc")
+    if a.todo[0] is .Copy(text) { assert text == "busy -x" } else { assert false }
+    // Alone, p pauses, and while looking back it leads to now.
+    type_keys(mut a, "p")
+    assert a.paused
+    a.act(.Back(3))
+    type_keys(mut a, "p")
+    assert a.mode() == .Live && a.paused
+}
+
+test "o opens the port it listens on, else shows the program, and not once it ended" {
+    let a = model()
+    a.take(servers())
+    a.pick(10)
+    type_keys(mut a, "o")
+    assert a.note == "Opened localhost:3000" && a.todo.len() == 1
+    a.act(.Search(":80"))
+    type_keys(mut a, "o")
+    assert a.note == "Opened localhost:8080"
+    a.act(.Search(""))
+    a.pick(30)
+    a.todo.clear()
+    type_keys(mut a, "o")
+    if a.todo[0] is .ShowFile { pid, .. } { assert pid == 30 } else { assert false }
+    a.take(reading(1001, [one(10, "node")]))
+    a.act(.Back(1))
+    a.pick(30)
+    a.todo.clear()
+    type_keys(mut a, "o")
+    assert a.todo.len() == 0 && a.note == "It has ended"
+}
+
+// ---- overnight ----
+
+priv fn night(before: u32, after: u32, on_power: u32, cpu_ns: u64, start_us: u64 = 7000) -> Night {
+    let ran = [RawRan {}; 5]
+    ran[0] = RawRan { pid: 7, start_us, cpu_ns }
+    Night { slept_s: 27600, woke_us: 5, before, after, on_power, count: if cpu_ns > 0 { 1 } else { 0 }, ran }
+}
+
+test "the overnight card shows only when there is something to tell" {
+    assert !worth_telling(Night {})
+    assert !worth_telling(night(84, 80, 0, 59_000_000_000))
+    assert worth_telling(night(84, 79, 0, 0))
+    assert worth_telling(night(84, 84, 0, 60_000_000_000))
+    assert !worth_telling(night(84, 56, 1, 0))
+    assert night_title(night(84, 56, 1, 0)) == "Slept 7 h 40 min, on power"
+}
+
+test "the card names by pid and start time, and dismissing it lasts" {
+    let a = watched(3)
+    a.night_arrived(night(84, 56, 0, 90_000_000_000))
+    assert a.card.title == "Slept 7 h 40 min, battery 84% to 56%" && a.card.rows.len() == 1 && a.card.rows[0].name == "busy"
+    assert a.night_words() == "Ran while asleep: busy"
+    a.night_arrived(night(84, 56, 0, 90_000_000_000, 1))
+    assert a.card.rows.len() == 0
+    a.act(.DismissNight)
+    assert a.card.woke_us == 0
+    a.take(step(3))
+    assert a.card.woke_us == 0
+}
+
+// ---- clear the desk ----
+
+priv fn desk() -> App {
+    let a = model()
+    let helper = one(11, "Browser Helper", 4.0, 3 << 30, 10, MEASURED | AWAKE)
+    a.take(reading(3600, [one(10, "Browser", 0.0, 1 << 30, 10, MEASURED | APP), move helper, one(20, "Editor", 0.0, 2 << 30, 20, MEASURED | APP), one(30, "Chat", 0.0, 1 << 20, 30, MEASURED | APP)]))
+    a.desk_arrived([DeskApp { pid: 10, unused_s: 7200, start_us: 10000 }, DeskApp { pid: 20, unused_s: 1800, start_us: 20000 }, DeskApp { pid: 30, unused_s: 60, start_us: 30000 }])
+    a
+}
+
+test "clear the desk: unused apps by memory with their helpers, nothing ticked" {
+    let a = desk()
+    assert a.desk.waiting && a.desk.lines.len() == 0
+    a.act(.Sheet(.Desk))
+    assert a.desk.lines.len() == 2 && a.desk.lines[0].pid == 10 && a.desk.lines[0].mem == 4 << 30 && a.desk.lines[0].awake && a.desk.lines[0].cpu > BUSY_CPU
+    assert a.desk.lines[1].pid == 20 && !a.desk.lines[1].awake && unused_text(a.desk.lines[0].unused_s) == "not used for 2 h"
+    assert a.ticked_count() == 0 && a.quit_words() == ""
+    a.act(.DeskQuit)
+    assert a.todo.len() == 0
+    a.act(.DeskTick(10))
+    a.act(.DeskTick(20))
+    assert a.quit_words() == "Quit 2 apps"
+    // Used again, or gone, takes the tick away.
+    a.desk_arrived([DeskApp { pid: 10, unused_s: 7200, start_us: 10000 }, DeskApp { pid: 20, unused_s: 0, start_us: 20000 }])
+    assert a.ticked_count() == 1
+    a.act(.DeskTick(10))
+    a.act(.DeskTick(10))
+    a.act(.DeskQuit)
+    assert a.todo.len() == 1 && a.desk.quitting.len() == 1 && a.ticked_count() == 0
+    if a.todo[0] is .QuitApp { pid, .. } { assert pid == 10 } else { assert false }
+    // Until it is over the choice stands.
+    assert a.asked(a.desk.lines[0])
+    a.act(.DeskTick(10))
+    assert a.ticked_count() == 0 && a.asked(a.desk.lines[0])
+    a.desk_watch(1, 5.0)
+    assert a.desk.note == "Asking 1 app to close…"
+    a.desk_watch(1, 6.0)
+    assert a.desk.note == "1 app is still open." && a.desk.quitting.len() == 0
+    a.act(.DeskTick(10))
+    assert a.ticked_count() == 1
+}
+
+test "before anything qualifies the sheet says since when it watched" {
+    let a = model()
+    a.take(reading(51000, []))
+    assert a.watching_words() == "Watching since 14:10. Apps unused for 30 min will appear here."
+}
+
+// ---- tremble ----
+
+priv fn woken(wakes: f32, load: f32) -> App {
+    let a = model()
+    a.liquid = true
+    let p = one(5, "chatty")
+    p.wakes = wakes
+    let s = reading(1, [move p])
+    s.loads = [load, 0.0]
+    a.take(move s)
+    a
+}
+
+test "tremble: nothing for an ordinary desktop, then more with more wake-ups" {
+    assert shake_of(2640.0).amp == 0.0 && shake_of(2999.0).amp == 0.0
+    assert shake_of(3000.0).amp == 0.4 && shake_of(3000.0).freq == 2.2
+    assert (shake_of(5500.0).amp - 0.7).abs() < 0.001 && (shake_of(5500.0).freq - 2.6).abs() < 0.001
+    assert shake_of(8000.0).amp == 1.0 && shake_of(8000.0).freq == 3.0
+    assert (shake_of(14000.0).amp - 1.4).abs() < 0.001 && (shake_of(14000.0).freq - 3.75).abs() < 0.001
+    assert shake_of(20000.0).amp == 1.8 && shake_of(20000.0).freq == 4.5 && shake_of(90000.0).amp == 1.8 && shake_of(90000.0).freq == 4.5
+}
+
+test "tremble: a burst after a reading with many wake-ups, then nothing to draw" {
+    let a = woken(8000.0, 0.5)
+    // A burst begins flat and swells.
+    assert a.shake.amp == 1.0 && a.tremble(0) == 0.0 && a.tremble(1) == 0.0
+    assert a.wake_rate() == "8,000/s" && a.waker() == .Some(0u64)
+    a.settle()
+    assert a.shake.amp == 0.0
+    let b = woken(8000.0, 0.5)
+    let frames: u32 = 0
+    let top: f32 = 0.0
+    while b.advance(0.05) && frames < 200 { frames += 1; top = std.num.max(top, b.tremble(0)) }
+    assert top == 1.0 && b.shake.amp == 0.0 && !b.advance(0.05)
+    assert woken(2900.0, 0.5).shake.amp == 0.0
+    let c = model()
+    c.liquid = true
+    c.settings.still = true
+    c.take(reading(1, []))
+    assert c.shake.amp == 0.0 && c.wake_rate() == "" && c.waker().is_none()
+}
+
+// ---- preferences ----
+
+test "an old version's preferences stay valid, and news is off" {
+    let a = model()
+    a.restore([1, 3, 0, 0, 2, 1, 1, 0, 1, 3, 5, 7, 2, UNSET])
+    assert a.settings.bar == .Vial && !a.settings.news && a.settings.quit_on_close && a.pace == 2
+    a.act(.Choose(.News, true))
+    let b = model()
+    b.restore(a.prefs())
+    assert b.settings.news
+    b.news = "0.3"
+    b.act(.Choose(.News, false))
+    assert b.news == ""
+}

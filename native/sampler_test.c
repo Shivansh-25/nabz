@@ -1,11 +1,14 @@
 // Standalone test of sampler.c:
 //   clang -std=c23 -Wall -Wextra -O2 native/sampler_test.c -framework IOKit -framework CoreFoundation -o sampler_test
 // Optional: --cores (which cpu indices background and interactive threads land on), --dump (readings to compare
-// with top and ps). It starts only its own children, which exit by themselves; it signals nothing.
+// with top and ps). It starts only its own children, which exit by themselves; it signals nothing. One of them
+// holds a power assertion for a moment, and the test itself listens on two ports of this Mac.
 #include "sampler.c" // first: sampler.c sets a feature macro, and the statics are under test
 
 #include <assert.h>
+#include <copyfile.h>
 #include <mach-o/dyld.h>
+#include <netinet/in.h>
 #include <pthread.h>
 #include <pthread/qos.h>
 #include <stdatomic.h>
@@ -200,6 +203,167 @@ static void test_args(void) {
     assert(!argv_open(buf, 4, &it));
 }
 
+static void test_runtimes(void) {
+    assert(runtime_of("node") == RUN_NODE && runtime_of("bun") == RUN_BUN && runtime_of("deno") == RUN_DENO);
+    assert(runtime_of("python") == RUN_PYTHON && runtime_of("python3") == RUN_PYTHON && runtime_of("python3.12") == RUN_PYTHON);
+    assert(runtime_of("Python") == RUN_PYTHON && runtime_of("python3.13t") == RUN_PYTHON && runtime_of("pypy3") == RUN_PYTHON);
+    assert(runtime_of("ruby") == RUN_RUBY && runtime_of("java") == RUN_JAVA && runtime_of("php8.3") == RUN_PHP && runtime_of("perl5.34") == RUN_PERL);
+    assert(!runtime_of("php-fpm") && !runtime_of("javac") && !runtime_of("nodemon") && !runtime_of("pythonw-x") && !runtime_of("") && !runtime_of("zsh"));
+}
+
+static void expect_script(int kind, int argc, const char *const *strings, int sort, const char *want) {
+    char buf[1024], out[PATH_MAX] = "";
+    argv_iter it;
+    size_t n = procargs(buf, "/x", argc, strings, argc);
+    assert(argv_open(buf, n, &it));
+    int got = script_of(kind, it, out, sizeof out);
+    if (got != sort || (sort && strcmp(out, want))) printf("script of %s %s: %d \"%s\"\n", strings[0], argc > 1 ? strings[1] : "", got, out);
+    assert(got == sort && (!sort || !strcmp(out, want)));
+}
+
+#define SCRIPT(kind, sort, want, ...) expect_script(kind, sizeof (const char *[]){__VA_ARGS__} / sizeof(char *), (const char *[]){__VA_ARGS__}, sort, want)
+
+static void test_scripts(void) {
+    SCRIPT(RUN_NODE, SCRIPT_PATH, "x.js", "node", "--inspect", "x.js", "--port", "1");
+    SCRIPT(RUN_NODE, SCRIPT_PATH, "x.js", "node", "-r", "dotenv/config", "--max-old-space-size=4096", "--", "x.js");
+    SCRIPT(RUN_NODE, SCRIPT_NAME, "dev", "node", "--run", "dev");
+    SCRIPT(RUN_NODE, SCRIPT_NONE, "", "node", "-e", "setInterval(()=>{},1)");
+    SCRIPT(RUN_NODE, SCRIPT_NONE, "", "node", "--print", "1");
+    SCRIPT(RUN_NODE, SCRIPT_NONE, "", "node");
+    SCRIPT(RUN_PYTHON, SCRIPT_NAME, "pkg", "python3", "-m", "pkg", "--flag");
+    SCRIPT(RUN_PYTHON, SCRIPT_NAME, "http.server", "python3", "-Im", "http.server");
+    SCRIPT(RUN_PYTHON, SCRIPT_NAME, "pkg", "python3", "-mpkg");
+    SCRIPT(RUN_PYTHON, SCRIPT_NONE, "", "python3", "-c", "print(1)", "x.py");
+    SCRIPT(RUN_PYTHON, SCRIPT_NONE, "", "python3", "-uc", "pass");
+    SCRIPT(RUN_PYTHON, SCRIPT_NONE, "", "python3", "-");
+    SCRIPT(RUN_PYTHON, SCRIPT_PATH, "x.py", "python3", "-u", "-W", "ignore", "-X", "dev", "x.py");
+    SCRIPT(RUN_PYTHON, SCRIPT_PATH, "x.py", "python3", "-Wignore", "--check-hash-based-pycs", "never", "x.py");
+    SCRIPT(RUN_JAVA, SCRIPT_PATH, "x.jar", "java", "-Xmx2g", "-Da.b=c", "-jar", "x.jar", "serve");
+    SCRIPT(RUN_JAVA, SCRIPT_NAME, "Daemon", "java", "-cp", "a.jar:b.jar", "org.example.Daemon", "8");
+    SCRIPT(RUN_JAVA, SCRIPT_NAME, "Main", "java", "@args", "-m", "app.mod/com.example.Main");
+    SCRIPT(RUN_BUN, SCRIPT_PATH, "server.ts", "bun", "--watch", "run", "server.ts");
+    SCRIPT(RUN_BUN, SCRIPT_PATH, "vite", "bun", "x", "vite");
+    SCRIPT(RUN_BUN, SCRIPT_NONE, "", "bun", "install");
+    SCRIPT(RUN_DENO, SCRIPT_PATH, "x.ts", "deno", "run", "-A", "--config", "deno.json", "x.ts");
+    SCRIPT(RUN_DENO, SCRIPT_PATH, "dev", "deno", "task", "dev");
+    SCRIPT(RUN_DENO, SCRIPT_NONE, "", "deno", "eval", "1");
+    SCRIPT(RUN_RUBY, SCRIPT_PATH, "bin/rails", "ruby", "-I", "lib", "-W0", "bin/rails", "server");
+    SCRIPT(RUN_RUBY, SCRIPT_NONE, "", "ruby", "-we", "sleep");
+    SCRIPT(RUN_PHP, SCRIPT_PATH, "router.php", "php", "-S", "localhost:8000", "-t", "public", "router.php");
+    SCRIPT(RUN_PHP, SCRIPT_NONE, "", "php", "-r", "sleep(1);");
+    SCRIPT(RUN_PERL, SCRIPT_PATH, "x.pl", "perl", "-Ilib/here", "-w", "x.pl");
+    SCRIPT(RUN_PERL, SCRIPT_NONE, "", "perl", "-we", "sleep");
+    // an empty string means rewritten arguments: nothing after it is believed
+    SCRIPT(RUN_NODE, SCRIPT_NONE, "", "next-server", "", "", "http_proxy=secret");
+    SCRIPT(RUN_NODE, SCRIPT_NONE, "", "", "x.js");
+    static char huge[PATH_MAX + 64];
+    memset(huge, 'a', sizeof huge - 1);
+    char buf[PATH_MAX + 256], out[PATH_MAX];
+    argv_iter it;
+    assert(argv_open(buf, procargs(buf, "/x", 2, (const char *[]){"node", huge}, 2), &it));
+    assert(script_of(RUN_NODE, it, out, sizeof out) == SCRIPT_NONE);
+}
+
+static void expect_folder(const char *dir, const char *want) {
+    uint8_t out[64];
+    size_t n = folder_label(dir, "/Users/me", out);
+    if (n != strlen(want) || memcmp(out, want, n)) printf("folder %s: \"%.*s\"\n", dir, (int)n, out);
+    assert(n == strlen(want) && !memcmp(out, want, n));
+}
+
+static void expect_script_label(int sort, const char *script, const char *dir, const char *want) {
+    uint8_t out[64];
+    size_t n = script_label(sort, script, dir, "/Users/me", out);
+    if (n != strlen(want) || memcmp(out, want, n)) printf("script %s in %s: \"%.*s\"\n", script, dir, (int)n, out);
+    assert(n == strlen(want) && !memcmp(out, want, n));
+}
+
+static void test_labels(void) {
+    expect_folder("/Users/me/code/my-shop", "my-shop");
+    expect_folder("/Users/me/code/my-shop/", "my-shop");
+    expect_folder("/Users/me/code/my-shop/api", "my-shop/api");
+    expect_folder("/Users/me/code/my-shop/src", "my-shop/src");
+    expect_folder("/Users/me/src", "src"); // the home folder's name says nothing
+    expect_folder("/app", "app");
+    expect_folder("/Users/me", "");
+    expect_folder("/", "");
+    expect_folder("", ""); // a folder that is gone
+    expect_folder("relative", "");
+    expect_folder("/private/var/folders/x/T/thing", "");
+    expect_folder("/tmp", "");
+    expect_folder("/usr/local/lib/thing", "");
+    expect_folder("/opt/homebrew", "");
+    expect_folder("/System/Library/x", "");
+    expect_folder("/Library/Application Support/x", "");
+    expect_folder("/Users/me/Library/thing", "thing");
+    expect_folder("/Users/me/p/node_modules/vite/bin", "");
+    expect_folder("/Users/me/p/node_modules", "");
+    expect_folder("/Users/me/p/node_modules_old", "node_modules_old");
+    expect_folder("/Users/me/.hidden", "");
+    expect_folder("/Users/me/.tool/trees/my-shop", "my-shop"); // only the folder's own dot counts
+    expect_folder("/Users/me/usr", "usr");
+    uint8_t out[64];
+    assert(folder_label("/Users/me/bad\xff\x01name", "/Users/me", out) == 8 && !memcmp(out, "bad?name", 8));
+    char path[PATH_MAX] = "/Users/me/";
+    for (int i = 0; i < 40; i++) strlcat(path, "\xc3\xa9", sizeof path);
+    assert(folder_label(path, "/Users/me", out) == 64); // 40 two-byte letters, cut between two
+    strlcat(path, "/api", sizeof path);
+    assert(folder_label(path, "/Users/me", out) == 3); // too long with its parent: the last part alone
+
+    expect_script_label(SCRIPT_PATH, "/Users/me/tools/sync.py", "/", "sync.py");
+    expect_script_label(SCRIPT_PATH, "/Users/me/p/node_modules/.bin/vite", "/Users/me", "vite");
+    expect_script_label(SCRIPT_PATH, "/Users/me/code/my-shop/index.js", "/", "my-shop");
+    expect_script_label(SCRIPT_PATH, "code/my-shop/src/main.py", "/Users/me", "my-shop/src");
+    expect_script_label(SCRIPT_PATH, "./my-shop/../other/server.js", "/Users/me", "other");
+    expect_script_label(SCRIPT_PATH, "index.js", "/Users/me", "");      // the folder is home
+    expect_script_label(SCRIPT_PATH, "/tmp/x/__main__.py", "/", "");    // the folder counts as none
+    expect_script_label(SCRIPT_PATH, "/Users/me/p/node_modules/a/cli.js", "/", "");
+    expect_script_label(SCRIPT_PATH, "index", "/", "index");            // no extension: not one of the generic files
+    expect_script_label(SCRIPT_PATH, "/Users/me/code/my-shop/", "/", "my-shop");
+    expect_script_label(SCRIPT_PATH, ".", "/Users/me/code/my-shop", "my-shop");
+    expect_script_label(SCRIPT_PATH, ".", "", "");
+    expect_script_label(SCRIPT_PATH, "https://example.com/tool.ts?token=secret", "/", "tool.ts");
+    expect_script_label(SCRIPT_PATH, "https://example.com/main.ts?token=secret", "/", "");
+    expect_script_label(SCRIPT_NAME, "http.server", "/", "http.server");
+    expect_script_label(SCRIPT_NONE, "x", "/", "");
+}
+
+static void test_port_set(void) {
+    port_set set;
+    set.count = 0;
+    add_port(&set, 8080, false);
+    add_port(&set, 80, true);
+    add_port(&set, 8080, true);
+    add_port(&set, 80, false);
+    assert(set.count == 2 && set.port[0] == 80 && set.port[1] == 8080 && set.any[0] && set.any[1]);
+    for (int i = 1000; i > 0; i--) add_port(&set, (uint16_t)i, false);
+    assert(set.count == 256);
+    for (size_t i = 1; i < set.count; i++) assert(set.port[i] > set.port[i - 1]);
+}
+
+static bool counted(CFStringRef type, int level, double age) {
+    CFNumberRef n = CFNumberCreate(NULL, kCFNumberIntType, &level);
+    CFDateRef d = CFDateCreate(NULL, 1000 - age);
+    const void *keys[] = {CFSTR("AssertType"), kIOPMAssertionLevelKey, CFSTR("AssertStartWhen")}, *values[] = {type, n, d};
+    CFDictionaryRef a = CFDictionaryCreate(NULL, keys, values, 3, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    bool yes = counts_as_awake(a, 1000);
+    CFRelease(a);
+    CFRelease(n);
+    CFRelease(d);
+    return yes;
+}
+
+static void test_assertion_types(void) {
+    assert(counted(CFSTR("PreventUserIdleSystemSleep"), 255, 11));
+    assert(counted(CFSTR("PreventUserIdleDisplaySleep"), 255, 11));
+    assert(counted(CFSTR("PreventSystemSleep"), 255, 11));
+    assert(counted(CFSTR("NoIdleSleepAssertion"), 255, 11) && counted(CFSTR("NoDisplaySleepAssertion"), 255, 11));
+    assert(!counted(CFSTR("PreventUserIdleSystemSleep"), 0, 11));
+    assert(!counted(CFSTR("PreventUserIdleSystemSleep"), 255, 9));
+    assert(!counted(CFSTR("UserIsActive"), 255, 11) && !counted(CFSTR("BackgroundTask"), 255, 11));
+    assert(!counted(CFSTR("ApplePushServiceTask"), 255, 11) && !counted(CFSTR("NetworkClientActive"), 255, 11));
+}
+
 static void test_capture(void) {
     char *buf = NULL;
     size_t cap = 0;
@@ -216,7 +380,7 @@ static void test_capture(void) {
 // ---- live ----------------------------------------------------------------------------------------
 
 static void test_live(void) {
-    assert(sizeof(nabz_proc) == 168 && sizeof(nabz_core) == 32 && sizeof(nabz_system) == 176);
+    assert(sizeof(nabz_proc) == 272 && sizeof(nabz_core) == 32 && sizeof(nabz_system) == 176);
     int32_t n = sample(1);
     assert(sys.mem_total > 0 && sys.mem_app && sys.mem_wired && sys.mem_cached);
     assert(sys.mem_app + sys.mem_wired + sys.mem_compressed + sys.mem_cached + sys.mem_free == sys.mem_total);
@@ -288,6 +452,7 @@ typedef struct { pid_t pid; int fd; } child;
 static child start_child(const char *path, char *const argv[]) {
     int fds[2], ready[2];
     assert(pipe(fds) == 0 && pipe(ready) == 0);
+    fcntl(fds[1], F_SETFD, FD_CLOEXEC); // or a later child would hold an earlier one's input open
     posix_spawn_file_actions_t a;
     posix_spawn_file_actions_init(&a);
     posix_spawn_file_actions_adddup2(&a, fds[0], 0);
@@ -380,16 +545,196 @@ static uint64_t footprint(void) {
     return r.ri_phys_footprint;
 }
 
+// ---- labels, ports, keeps awake ------------------------------------------------------------------
+
+static int listen_on(int family, bool any, uint16_t *port) {
+    int fd = socket(family, SOCK_STREAM, 0), one = 1;
+    assert(fd >= 0);
+    struct sockaddr_in v4 = {.sin_len = sizeof v4, .sin_family = AF_INET, .sin_port = htons(*port),
+                             .sin_addr.s_addr = htonl(any ? INADDR_ANY : INADDR_LOOPBACK)};
+    struct sockaddr_in6 v6 = {.sin6_len = sizeof v6, .sin6_family = AF_INET6, .sin6_port = htons(*port),
+                              .sin6_addr = any ? in6addr_any : in6addr_loopback};
+    struct sockaddr *a = family == AF_INET ? (struct sockaddr *)&v4 : (struct sockaddr *)&v6;
+    socklen_t len = family == AF_INET ? sizeof v4 : sizeof v6;
+    if (family == AF_INET6) assert(setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof one) == 0);
+    assert(bind(fd, a, len) == 0 && listen(fd, 1) == 0 && getsockname(fd, a, &len) == 0);
+    *port = ntohs(family == AF_INET ? v4.sin_port : v6.sin6_port);
+    return fd;
+}
+
+static nabz_proc myself(void) {
+    usleep(10000); // the kernel adds up a thread's CPU time when it stops running, and look() goes by that
+    int32_t n = sample(0);
+    return *find(n, (uint32_t)getpid());
+}
+
+static void test_ports(void) {
+    usleep(1600000); // this process was new at its first reading, so its ports waited
+    look_every_ns = look_new_ns = 0;
+    nabz_proc before = myself();
+    uint16_t near = 0, far = 0;
+    int a = listen_on(AF_INET, false, &near), b = listen_on(AF_INET6, false, &near);
+    int c = listen_on(AF_INET, true, &far), d = listen_on(AF_INET6, true, &far);
+    nabz_proc me = myself();
+    assert(me.port_count == before.port_count + 2);
+    int seen = 0;
+    for (uint32_t i = 0; i < me.port_count && i < 8; i++) {
+        assert(i == 0 || me.ports[i] > me.ports[i - 1]);
+        if (me.ports[i] == near) { seen++; assert(!(me.ports_any >> i & 1)); }
+        if (me.ports[i] == far) { seen++; assert(me.ports_any >> i & 1); }
+    }
+    assert(seen == 2);
+    close(a); close(b); close(c); close(d);
+    me = myself();
+    assert(me.port_count == before.port_count);
+    // more than eight: the lowest are kept and all are counted
+    int many[12];
+    uint16_t ports[12] = {0};
+    for (int i = 0; i < 12; i++) many[i] = listen_on(AF_INET, false, &ports[i]);
+    me = myself();
+    assert(me.port_count == 12);
+    uint16_t lowest = 65535;
+    for (int i = 0; i < 12; i++) if (ports[i] < lowest) lowest = ports[i];
+    assert(me.ports[0] == lowest && me.ports[7]);
+    for (int i = 0; i < 12; i++) close(many[i]);
+    assert(myself().port_count == 0);
+}
+
+// A copy of this program under a runtime's name, started in dir.
+static child start_in(const char *program, const char *dir, const char *script) {
+    char here[PATH_MAX];
+    assert(getcwd(here, sizeof here) && chdir(dir) == 0);
+    child c = start_child(program, (char *[]){"node", "--inspect", (char *)script, "--child", NULL});
+    assert(chdir(here) == 0);
+    return c;
+}
+
+static void expect_label(int32_t n, uint32_t pid, const char *want) {
+    const nabz_proc *p = find(n, pid);
+    assert(p);
+    if (p->label_len != strlen(want) || memcmp(p->label, want, p->label_len)) printf("label \"%.*s\", wanted \"%s\"\n", (int)p->label_len, p->label, want);
+    assert(p->label_len == strlen(want) && !memcmp(p->label, want, p->label_len));
+}
+
+static void test_runtime_label(void) {
+    char self[PATH_MAX], tmp[] = "/private/tmp/nabz-test.XXXXXX", node[PATH_MAX], gone[PATH_MAX];
+    uint32_t size = sizeof self;
+    assert(_NSGetExecutablePath(self, &size) == 0 && mkdtemp(tmp));
+    snprintf(node, sizeof node, "%s/node", tmp);
+    snprintf(gone, sizeof gone, "%s/gone", tmp);
+    assert(copyfile(self, node, NULL, COPYFILE_ALL) == 0 && mkdir(gone, 0700) == 0);
+    child shared = start_in(node, "/Users/Shared", "x.js");
+    child root = start_in(node, "/", "/Users/Shared/tools/sync.js");
+    child generic = start_in(node, "/", "/Users/Shared/my-shop/index.js");
+    child deleted = start_in(node, gone, "server.js");
+    assert(rmdir(gone) == 0);
+    char dir[PATH_MAX];
+    working_folder((uint32_t)deleted.pid, dir);
+    printf("a deleted working folder reads as %s\n", !*dir ? "empty" : strcmp(dir, gone) ? "another path" : "its old path");
+    int32_t n = sample(0);
+    expect_label(n, (uint32_t)shared.pid, "Shared");
+    expect_label(n, (uint32_t)root.pid, "sync.js");
+    expect_label(n, (uint32_t)generic.pid, "my-shop");
+    expect_label(n, (uint32_t)deleted.pid, "");
+    expect_label(n, (uint32_t)getpid(), ""); // not a runtime
+    assert(find(n, (uint32_t)getpid())->wakeups > 0);
+    stop_child(shared);
+    stop_child(root);
+    stop_child(generic);
+    stop_child(deleted);
+    assert(unlink(node) == 0 && rmdir(tmp) == 0);
+}
+
+// Takes an assertion, for another process when pid is not 0. Released when this process ends at the latest.
+static IOPMAssertionID hold(const char *name, int pid) {
+    CFStringRef text = CFStringCreateWithCString(NULL, name, kCFStringEncodingUTF8);
+    CFNumberRef number = CFNumberCreate(NULL, kCFNumberIntType, &pid);
+    int on = kIOPMAssertionLevelOn;
+    CFNumberRef level = CFNumberCreate(NULL, kCFNumberIntType, &on);
+    const void *keys[] = {kIOPMAssertionTypeKey, kIOPMAssertionNameKey, kIOPMAssertionLevelKey, CFSTR("AssertionOnBehalfOfPID")};
+    const void *values[] = {kIOPMAssertPreventUserIdleSystemSleep, text, level, number};
+    CFDictionaryRef d = CFDictionaryCreate(NULL, keys, values, pid ? 4 : 3, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    IOPMAssertionID id = 0;
+    assert(IOPMAssertionCreateWithProperties(d, &id) == kIOReturnSuccess);
+    CFRelease(d);
+    CFRelease(level);
+    CFRelease(number);
+    CFRelease(text);
+    return id;
+}
+
+// --child --hold pid: holds until told 'r', and exits at the end of input.
+static int holding_child(int held_for) {
+    IOPMAssertionID id = hold("Nabz test \x01hold", held_for);
+    char byte = 0;
+    if (write(1, &byte, 1) != 1) return 1;
+    while (read(0, &byte, 1) > 0)
+        if (byte == 'r' && IOPMAssertionRelease(id) != kIOReturnSuccess) return 1;
+    return 0;
+}
+
+static bool awake(int32_t n, pid_t pid) {
+    const nabz_proc *p = find(n, (uint32_t)pid);
+    assert(p);
+    return p->flags & NABZ_AWAKE;
+}
+
+static void test_awake(void) {
+    char self[PATH_MAX];
+    uint32_t size = sizeof self;
+    assert(_NSGetExecutablePath(self, &size) == 0);
+    awake_every_ns = 0;
+    child plain = start_child(self, (char *[]){"zero", "--child", NULL});
+    child holder = start_child(self, (char *[]){"zero", "--child", "--hold", "0", NULL});
+    uint8_t out[64];
+    awake_age_s = 3600;
+    assert(!awake(sample(0), holder.pid) && nabz_awake_reason((uint32_t)holder.pid, out, sizeof out) == 0);
+    awake_age_s = 0;
+    int32_t n = sample(0);
+    assert(awake(n, holder.pid) && !awake(n, plain.pid));
+    assert(nabz_awake_reason((uint32_t)holder.pid, out, sizeof out) == 14 && !memcmp(out, "Nabz test hold", 14));
+    assert(nabz_awake_reason((uint32_t)holder.pid, out, 4) == 4 && nabz_awake_reason((uint32_t)plain.pid, out, sizeof out) == 0);
+    // released
+    assert(write(holder.fd, "r", 1) == 1);
+    for (int i = 0; i < 100 && awake(n = sample(0), holder.pid); i++) usleep(20000);
+    assert(!awake(n, holder.pid) && nabz_awake_reason((uint32_t)holder.pid, out, sizeof out) == 0);
+    stop_child(holder);
+
+    // held for another process: that one is marked, not the holder
+    char pid[16];
+    snprintf(pid, sizeof pid, "%d", plain.pid);
+    holder = start_child(self, (char *[]){"zero", "--child", "--hold", pid, NULL});
+    n = sample(0);
+    assert(awake(n, plain.pid) && !awake(n, holder.pid));
+    assert(nabz_awake_reason((uint32_t)plain.pid, out, sizeof out) == 14);
+    assert(nabz_awake_reason((uint32_t)holder.pid, out, sizeof out) == 0);
+    stop_child(plain); // the one it is held for is gone: the holder answers
+    n = sample(0);
+    assert(awake(n, holder.pid) && nabz_awake_reason((uint32_t)holder.pid, out, sizeof out) == 14);
+    stop_child(holder);
+
+    // Nabz's own assertions are not shown
+    IOPMAssertionID mine = hold("own", 0);
+    assert(!awake(sample(0), getpid()) && nabz_awake_reason((uint32_t)getpid(), out, sizeof out) == 0);
+    assert(IOPMAssertionRelease(mine) == kIOReturnSuccess);
+    awake_age_s = 10;
+}
+
 static void test_stability(void) {
     uint64_t mem = 0;
     int fds = 0, ports = 0;
     uint32_t refs = 0;
+    look_every_ns = look_new_ns = awake_every_ns = 0; // every reading does everything
+    awake_age_s = 0;
     for (int i = 0; i < 300; i++) {
         if (i % 25 == 0) ps_last_ns = 0; // force a ps run
         int32_t n = sample(1);
         const nabz_proc *me = find(n, (uint32_t)getpid());
         uint8_t out[512];
         assert(me && nabz_detail(me->pid, me->start_us, out, sizeof out) > 0);
+        nabz_awake_reason(me->pid, out, sizeof out);
+        for (int32_t k = 0; k < n; k++)
+            if (procs[k].flags & NABZ_AWAKE) nabz_awake_reason(procs[k].pid, out, sizeof out);
         if (i == 50) { mem = footprint(); fds = fd_count(); ports = port_count(); refs = host_refs(); }
     }
     printf("over samples 50..300: footprint %.2f -> %.2f MB, fds %d -> %d, ports %d -> %d, host refs %u -> %u\n",
@@ -401,10 +746,22 @@ static void test_stability(void) {
 }
 
 static void test_cost(void) {
+    look_every_ns = 10000000000ull; // as shipped
+    look_new_ns = 1500000000ull;
+    awake_every_ns = 4500000000ull;
+    awake_age_s = 10;
     for (int i = 0; i < 3; i++) sample(0);
     uint64_t t = now_ns();
     for (int i = 0; i < 200; i++) sample(0);
     printf("warm sample, slow=0: %.2f ms mean\n", (double)(now_ns() - t) / 200 / 1e6);
+    uint64_t paced = 0;
+    for (int i = 0; i < 10; i++) {
+        usleep(2000000);
+        t = now_ns();
+        sample(0);
+        paced += now_ns() - t;
+    }
+    printf("sample 2 s apart, slow=0: %.2f ms mean\n", (double)paced / 10 / 1e6);
     double total = 0;
     for (int i = 0; i < 5; i++) {
         ps_last_ns = 0;
@@ -467,7 +824,11 @@ static void show(void) {
 }
 
 int main(int argc, char **argv) {
-    if (argc > 1 && !strcmp(argv[1], "--child")) {
+    for (int i = 1; i + 1 < argc; i++)
+        if (!strcmp(argv[i], "--hold")) return holding_child(atoi(argv[i + 1]));
+    bool is_child = false; // anywhere, so that a child can look like "node --inspect x.js"
+    for (int i = 1; i < argc; i++) is_child |= !strcmp(argv[i], "--child");
+    if (is_child) {
         char byte = 0;
         if (write(1, &byte, 1) != 1) return 1;
         while (read(0, &byte, 1) > 0) {}
@@ -476,7 +837,7 @@ int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (argc > 1 && !strcmp(argv[1], "--cores")) { show_cores(); return 0; }
     if (argc > 1 && !strcmp(argv[1], "--dump")) { show(); return 0; }
-    alarm(60); // a hang is a failure
+    alarm(150); // a hang is a failure
     test_time();
     test_counters();
     test_text();
@@ -484,10 +845,18 @@ int main(int argc, char **argv) {
     test_levels();
     test_names();
     test_args();
+    test_runtimes();
+    test_scripts();
+    test_labels();
+    test_port_set();
+    test_assertion_types();
     test_capture();
     test_live();
     test_cpu();
     test_privacy();
+    test_ports();
+    test_runtime_label();
+    test_awake();
     test_stability();
     test_cost();
     puts("all sampler tests passed");

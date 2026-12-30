@@ -1,0 +1,156 @@
+/// The menu bar text and its menu, laid out as native/nabz.h says. Always the live reading.
+namespace nabz
+
+/// One app under a vital. When a program from outside the app's own bundle may make up most of the
+/// figure, `kid` names it, and the window loop says whether it is from outside.
+pub struct MenuLine {
+    pub pid: u32 = 0
+    pub start_us: u64 = 0
+    pub name: str = ""
+    pub amount: f64 = 0.0
+    /// 0 when there is nothing to ask.
+    pub kid: u32 = 0
+    pub kid_us: u64 = 0
+    priv kid_name: str = ""
+    priv kid_amount: f64 = 0.0
+    pub outside: bool = false
+}
+
+pub struct Menu {
+    pub cpu: Vec<MenuLine> = []
+    pub mem: Vec<MenuLine> = []
+}
+
+/// A program counts for its app's row when it makes up more than this much of the app's figure.
+priv const MOST: f64 = 0.6
+
+/// "node · my-shop" when what a runtime runs is known.
+pub fn full_name(p: Proc) -> str { if p.label == "" { p.name.clone() } else { "${p.name} · ${p.label}" } }
+
+priv fn top_lines(procs: [Proc], by: Sort) -> Vec<MenuLine> {
+    let all: std.Set<u32> = std.Set.new()
+    for i in 0..procs.len { let _ = all.insert(procs[i].pid) }
+    let none: Vec<Row> = []
+    let rows = build(procs, .Owner, by, all, "", none.view_of())
+    let out: Vec<MenuLine> = []
+    let i: u64 = 0
+    while i < rows.len() && out.len() < 3 {
+        let top = rows[i]
+        let p: view Proc = procs[top.ix.to_u64()]
+        let line = MenuLine { pid: top.pid, start_us: p.start_us, name: full_name(p), amount: top.amount(by) }
+        // Down from the app into whichever child holds most of the whole app's figure.
+        let chain: Vec<Row> = []
+        let at = top
+        let j = i + 1
+        while j < rows.len() && rows[j].depth > 0 {
+            let r = rows[j]
+            if r.depth == at.depth + 1 && line.amount > 0.0 && r.amount(by) > line.amount * MOST {
+                chain.push(r)
+                at = r
+            }
+            j += 1
+        }
+        if p.flags & APP != 0 && !chain.is_empty() {
+            // Of a program and its own workers, the outermost says it best.
+            let k = chain.len() - 1
+            while k > 0 && procs[chain[k - 1].ix.to_u64()].name == procs[chain[k].ix.to_u64()].name { k -= 1 }
+            let kid: view Proc = procs[chain[k].ix.to_u64()]
+            // macOS only answers for the person's own processes.
+            if kid.can_end == 0 {
+                line.kid = kid.pid
+                line.kid_us = kid.start_us
+                line.kid_name = full_name(kid)
+                line.kid_amount = chain[k].amount(by)
+            }
+        }
+        out.push(move line)
+        i = j
+    }
+    out
+}
+
+/// The three apps that use most CPU and most memory.
+pub fn App.menu_plan(a: App) -> Menu {
+    if !a.ready { return Menu {} }
+    let now = a.live()
+    Menu { cpu: top_lines(now.procs.view_of(), .Cpu), mem: top_lines(now.procs.view_of(), .Memory) }
+}
+
+/// What a click on `pid` should show: the program, when every row under that app showed one.
+pub fn Menu.target(m: Menu, pid: u32) -> u32 {
+    let kid: u32 = 0
+    for l in m.cpu { if l.pid == pid { if !l.outside { return pid }; kid = l.kid } }
+    for l in m.mem { if l.pid == pid { if !l.outside { return pid }; kid = l.kid } }
+    if kid != 0 { kid } else { pid }
+}
+
+priv fn push_apps(mut out: str, lines: Vec<MenuLine>, by: Sort) {
+    let order: Vec<(f64, u64)> = []
+    for i in 0..lines.len() { order.push((if lines[i].outside { lines[i].kid_amount } else { lines[i].amount }, i)) }
+    // A program's own figure can put its app's row further down.
+    order.sort_unstable_by { x, y => if x.0 > y.0 { Ordering.Less } else if x.0 < y.0 { Ordering.Greater } else { x.1.cmp(y.1) } }
+    for o in order {
+        let l: view MenuLine = lines[o.1]
+        let figure = if by == .Cpu { percent_text(o.0.to_f32()) } else { size_text(o.0.to_u64()) }
+        if l.outside { out.push("\n${l.pid}\t${l.kid_name}\t$figure\tin ${l.name}\t") } else { out.push("\n${l.pid}\t${l.name}\t$figure") }
+    }
+}
+
+priv fn status(mut out: str, tag: u32, words: str, tip: str) { out.push("\nstatus\t$tag\t$words\t$tip\t") }
+
+/// At most two lines of news about the Mac, then Clear the desk when something qualifies.
+priv fn push_status(a: App, mut out: str) {
+    let now = a.live()
+    let left: u32 = 2
+    if now.system.battery == 1 {
+        let awake = awake_of(now.procs.view_of())
+        if !awake.is_empty() {
+            let more = awake.len() - 1
+            let names = ""
+            for i in 0..awake.len() {
+                if i > 0 { names.push(", ") }
+                names.push(awake[i].name)
+            }
+            status(mut out, awake[0].pid, "Kept awake by ${awake[0].name}${if more == 0 { "" } else { " +$more" }}", "$names ${if more == 0 { "keeps" } else { "keep" }} this Mac awake")
+            left -= 1
+        }
+    }
+    if a.card.woke_us != 0 {
+        status(mut out, TAG_NIGHT, a.night_words(), a.card.title)
+        left -= 1
+    }
+    if left > 0 && a.news != "" { status(mut out, TAG_NEWS, "Nabz ${a.news} is out", "Opens the release page") }
+    if a.desk.waiting { status(mut out, TAG_DESK, "Clear the desk…", "Apps unused for ${UNUSED_S / 60} min or more") }
+}
+
+/// The figures, then CPU and memory, each with the three apps that use most of it, then the status
+/// lines. Memory also says what it is made of.
+pub fn App.menu_words(a: App, paused: bool, plan: Menu) -> str {
+    if !a.ready { return "–" }
+    let now = a.live()
+    let s = now.system
+    let load = load_of(now.loads.view_of())
+    let cpu = "${fixed((load * 100.0).to_f64(), 0)}%"
+    let mem = size_text(used_of(s))
+    // A blank as wide as a digit, so the menu bar does not shift between 9% and 10%.
+    let pad = if load < 0.095 { "\u{2007}" } else { "" }
+    let short = match a.settings.bar { .Vial => "", _ => if paused { "Paused" } else { match a.settings.bar { .Cpu => "$pad$cpu", .Memory => mem.clone(), _ => "$pad$cpu  $mem" } } }
+    let state = match s.pressure { 2 => "Pressure is high", 4 => "Pressure is critical", _ => "" }
+    let known = s.mem_total > 0
+    let total = std.num.max(s.mem_total, 1u64).to_f64()
+    let full = used_of(s).to_f64() / total
+    let out = "$short\nCPU\t$cpu\t${fixed((load * 1000.0).to_f64(), 0)}\t${if paused { "Paused" } else { "" }}"
+    push_apps(mut out, plan.cpu, .Cpu)
+    let of = if known { "${fixed(used_of(s).to_f64() / 1073741824.0, 1)} of ${fixed(s.mem_total.to_f64() / 1073741824.0, 0)} GB" } else { "–" }
+    out.push("\nMemory\t$of\t${fixed(full * 1000.0, 0)}\t$state")
+    let parts = [s.mem_app, s.mem_wired, s.mem_compressed, s.mem_cached]
+    out.push("\nparts")
+    for i in 0..parts.len { out.push("\t${fixed(parts[i].to_f64() / total * 1000.0, 0)}\t${if known { size_text(parts[i]) } else { "–" }}") }
+    out.push("\t${if known { size_text(s.swap_used) } else { "–" }}")
+    push_apps(mut out, plan.mem, .Memory)
+    push_status(a, mut out)
+    out
+}
+
+/// The menu as it is when no program is known to come from outside its app.
+pub fn App.menu_text(a: App, paused: bool) -> str { a.menu_words(paused, a.menu_plan()) }

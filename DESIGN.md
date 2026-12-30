@@ -38,7 +38,8 @@ and PID never move, new columns slot in beside them; P pauses, since Space press
 
 ## Safety
 
-- No root, no helper tool, no kernel extension, nothing sent anywhere. The only thing changed on the
+- No root, no helper tool, no kernel extension. Nothing is sent anywhere, except the version check, which is
+  off by default: one plain request a day to GitHub's public list of releases, with nothing about the user. The only thing changed on the
   Mac is the login item, and only when Open at login is clicked. Choices are kept in the app's own
   preferences (`local.nabz.monitor`).
 - Everything reads, except `native/end.m`. It is tested on processes it starts itself.
@@ -56,6 +57,19 @@ and PID never move, new columns slot in beside them; P pauses, since Space press
 - Arguments are read for the picked process only. The environment is never read out,
   since it often holds keys. A program that rewrites its own arguments could still expose some.
 
+- Project names come from what the kernel says. Nabz never opens the folder, or macOS would ask for access to Documents.
+- Nothing can be ended while looking at the past: the PID may belong to something else by now.
+- Clear the desk only asks, as Cmd+Q does. Nothing is ticked at first. Finder and Nabz are never listed.
+
+## Time
+
+- The list is live, rewound or marked, one at a time. Esc goes back one step.
+- 300 readings are kept, in memory only, about 1.4 MB: one table of names, and per reading only what changed.
+- A rewound view is pinned to its reading, so it stays still while new readings arrive.
+- The graph starts at 90 readings and widens to 300, since ten empty minutes after launch look broken.
+- Overnight says "ran while asleep", never "caused". It stays away unless the battery fell 5 points or something used a minute of CPU.
+- The tremble starts at 3,000 wake-ups a second. At 400 it never stopped: ordinary use is about 2,500.
+
 ## Look
 
 From Leech: near-black, bone text, a serif for the big numbers, red liquid in glass.
@@ -64,6 +78,7 @@ CPU in the list is a thin line under the number, so the number stays readable.
 
 ## Settings and keys
 
+- In Settings, answers share one right edge and descriptions stay in the left column.
 - A setting exists only where two people would want different things. The rest is remembered.
 - Settings and Keys replace the right side, so the list stays in view. No second window.
 - Only the basics of Vim, always on: no counts, no modes, no switch. While typing in search every
@@ -87,7 +102,7 @@ CPU in the list is a thin line under the number, so the number stays readable.
   It is built when opened, and its figures stand still while it is open.
 - In the menu the memory level is the window's parts, not a second bar. Cached is the quiet one, since
   the figure above leaves it out. No alarm colours: swap turns bold only while there is pressure.
-- The menu bar has figures and one dot, no icon. The dot is memory pressure, since memory in use alone
+- The menu bar has figures and one small vial, no icon. The vial is memory pressure, since memory in use alone
   does not say whether the Mac is short of it. It sits after the memory figure, and its tooltip says it in words.
 - The menu bar item is never hidden or removed: macOS keeps four windows each time.
 - The menu bar and the window have separate paces. Readings follow the menu bar while Nabz rests;

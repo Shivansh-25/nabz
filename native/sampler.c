@@ -7,6 +7,7 @@
 #include <IOKit/IOKitLib.h>
 #include <IOKit/ps/IOPSKeys.h>
 #include <IOKit/ps/IOPowerSources.h>
+#include <IOKit/pwr_mgt/IOPMLib.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -18,6 +19,7 @@
 #include <net/if_types.h>
 #include <net/route.h>
 #include <poll.h>
+#include <pwd.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdbool.h>
@@ -36,6 +38,12 @@
 #define NET_EVERY_NS 900000000ull
 #define NET_IDLE_NS 9500000000ull // enough to have an average ready when somebody looks
 #define NET_DEADLINE_NS 1000000000ull
+
+// Variables, not constants, so the tests need not wait.
+static uint64_t look_every_ns = 10000000000ull; // ports and working folder of one process
+static uint64_t look_new_ns = 1500000000ull;    // a new process gets this long to start listening
+static uint64_t awake_every_ns = 4500000000ull;
+static double awake_age_s = 10;                 // shorter holds are passing work, not worth a word
 
 static uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
 
@@ -158,6 +166,199 @@ static uint32_t role_from_args(argv_iter it) {
     return NABZ_ROLE_NONE;
 }
 
+// ---- what a runtime runs -------------------------------------------------------------------------
+// Text from the kernel only. The folder and the script are never opened or listed: macOS might then
+// ask for access to Documents.
+
+enum { RUN_NONE, RUN_NODE, RUN_BUN, RUN_DENO, RUN_PYTHON, RUN_RUBY, RUN_JAVA, RUN_PHP, RUN_PERL };
+enum { SCRIPT_NONE, SCRIPT_PATH, SCRIPT_NAME }; // NAME: a module, class or task, so no folder to look at
+
+// exe is the program's file name. "python3.12" and "perl5.34" count, "php-fpm" does not.
+static int runtime_of(const char *exe) {
+    static const struct { const char *name; int kind; } known[] = {
+        {"node", RUN_NODE}, {"nodejs", RUN_NODE}, {"bun", RUN_BUN}, {"deno", RUN_DENO}, {"python", RUN_PYTHON},
+        {"Python", RUN_PYTHON}, {"pypy", RUN_PYTHON}, {"ruby", RUN_RUBY}, {"java", RUN_JAVA}, {"php", RUN_PHP}, {"perl", RUN_PERL},
+    };
+    for (size_t i = 0; i < sizeof known / sizeof *known; i++) {
+        size_t n = strlen(known[i].name);
+        if (strncmp(exe, known[i].name, n) != 0) continue;
+        const char *rest = exe + n;
+        rest += strspn(rest, "0123456789.");
+        if (!*rest || (known[i].kind == RUN_PYTHON && !strcmp(rest, "t"))) return known[i].kind;
+    }
+    return RUN_NONE;
+}
+
+// Whether word is one of the space-separated words.
+static bool one_of(const char *words, const char *word) {
+    size_t n = strlen(word);
+    for (const char *w = words; n && *w; w += strcspn(w, " "), w += strspn(w, " "))
+        if (strcspn(w, " ") == n && !memcmp(w, word, n)) return true;
+    return false;
+}
+
+// The script, jar, module or class in the arguments, into out. An empty argument ends the search: it is the
+// mark of a process that rewrote its arguments, and what follows may be its environment.
+static int script_of(int kind, argv_iter it, char *out, size_t cap) {
+    const char *a;
+    size_t n;
+    bool sub_done = false, module_next = false;
+    if (!argv_next(&it, &a, &n) || !n) return SCRIPT_NONE; // argv[0]
+    while (argv_next(&it, &a, &n)) {
+        if (!n || n >= cap || a + n >= it.end) break; // too long, or cut off with no NUL
+        int sort = module_next ? SCRIPT_NAME : SCRIPT_PATH;
+        if (!module_next && a[0] == '-') {
+            if (n == 1) break; // the script comes from stdin
+            if (!strcmp(a, "--")) continue;
+            const char *takes = "";
+            if (kind == RUN_PYTHON && a[1] != '-') { // letters may be bundled: -Im pkg
+                size_t i = 1;
+                while (i < n && !strchr("cmWX", a[i])) i++;
+                if (i == n) continue;
+                if (a[i] == 'c') break;
+                if (a[i] == 'm') {
+                    if (i + 1 < n) { strlcpy(out, a + i + 1, cap); return SCRIPT_NAME; }
+                    module_next = true;
+                } else if (i + 1 == n && !argv_next(&it, &a, &n)) break;
+                continue;
+            }
+            if ((kind == RUN_RUBY || kind == RUN_PERL) && a[1] != '-') {
+                const char *valued = kind == RUN_RUBY ? "IrCE" : "IMm";
+                if (strchr(valued, a[1])) { if (n == 2 && !argv_next(&it, &a, &n)) break; continue; }
+                if (!strchr("WKFTix0lC", a[1]) && strpbrk(a + 1, kind == RUN_RUBY ? "e" : "eE")) break; // code, not a file
+                continue;
+            }
+            switch (kind) {
+            case RUN_PYTHON: takes = "--check-hash-based-pycs"; break;
+            case RUN_NODE:
+                if (one_of("-e -p -pe --eval --print", a)) return SCRIPT_NONE;
+                if (!strcmp(a, "--run")) { module_next = true; continue; }
+                takes = "-r --require --import --loader --experimental-loader -C --conditions --env-file --env-file-if-exists "
+                        "--title --input-type --inspect-port --debug-port";
+                break;
+            case RUN_BUN:
+                if (one_of("-e -p --eval --print", a)) return SCRIPT_NONE;
+                takes = "-r --preload --require --import --cwd -c --config --env-file --port -d --define";
+                break;
+            case RUN_DENO: takes = "-c --config --import-map --lock --cert --location --seed --env-file -L --log-level --port --host"; break;
+            case RUN_JAVA:
+                if (!strcmp(a, "-jar")) continue; // the jar is the next plain argument
+                if (!strcmp(a, "-m") || !strcmp(a, "--module")) { module_next = true; continue; }
+                takes = "-cp -classpath --class-path -p --module-path --upgrade-module-path --add-opens --add-exports --add-modules --add-reads";
+                break;
+            case RUN_PHP:
+                if (one_of("-r -R -B -E", a)) return SCRIPT_NONE;
+                takes = "-d -c -t -z -S";
+                break;
+            }
+            if (one_of(takes, a) && !argv_next(&it, &a, &n)) break;
+            continue;
+        }
+        if (kind == RUN_JAVA && a[0] == '@') continue; // a file of more arguments
+        if (kind == RUN_BUN || kind == RUN_DENO) {
+            if (!sub_done && one_of(kind == RUN_BUN ? "run x" : "run serve test task watch", a)) { sub_done = true; continue; }
+            if (!sub_done && one_of("add build cache check compile create eval exec fmt info init install link lint outdated patch "
+                                    "pm publish remove repl test uninstall unlink update upgrade why", a)) break;
+        }
+        if (kind == RUN_JAVA && !(n > 4 && !strcmp(a + n - 4, ".jar"))) { // a class: keep its last part
+            const char *dot = strrchr(a, '.'), *slash = strrchr(a, '/');
+            if (slash) a = slash + 1; // module/class
+            if (dot && dot >= a) a = dot + 1;
+            sort = SCRIPT_NAME;
+        }
+        strlcpy(out, a, cap);
+        return *out ? sort : SCRIPT_NONE;
+    }
+    return SCRIPT_NONE;
+}
+
+// dir joined with path, "." and ".." resolved as text. False when it does not fit or there is no start.
+static bool join_path(const char *dir, const char *path, char *out, size_t cap) {
+    size_t used = 0;
+    if (path[0] != '/' && dir[0] != '/') return false;
+    const char *parts[2] = {path[0] == '/' ? "" : dir, path};
+    for (int i = 0; i < 2; i++)
+        for (const char *s = parts[i]; *s;) {
+            s += strspn(s, "/");
+            size_t n = strcspn(s, "/");
+            if (n == 2 && s[0] == '.' && s[1] == '.') { while (used && out[--used] != '/') {} }
+            else if (n && !(n == 1 && s[0] == '.')) {
+                if (used + n + 2 > cap) return false;
+                out[used++] = '/';
+                memcpy(out + used, s, n);
+                used += n;
+            }
+            s += n;
+        }
+    if (!used) out[used++] = '/';
+    out[used] = 0;
+    return true;
+}
+
+// "my-shop", or "my-shop/api" when the last part alone says little. 0 for a folder that says nothing.
+static size_t folder_label(const char *dir, const char *home, uint8_t out[64]) {
+    char path[PATH_MAX];
+    if (dir[0] != '/' || !join_path("", dir, path, sizeof path) || !strcmp(path, "/") || !strcmp(path, home)) return 0;
+    char first[16] = "";
+    size_t n = strcspn(path + 1, "/");
+    if (n < sizeof first) memcpy(first, path + 1, n);
+    if (one_of("tmp private var usr opt System Library", first)) return 0;
+    for (const char *s = path; (s = strstr(s, "/node_modules")); s++)
+        if (s[13] == '/' || !s[13]) return 0;
+    char *slash = strrchr(path, '/'), *leaf = slash + 1, *from = leaf;
+    if (leaf[0] == '.') return 0;
+    if (slash != path && one_of("src app apps api server web client backend frontend packages scripts public cmd pkg lib dist build bin "
+                                "target out www", leaf)) {
+        *slash = 0;
+        if (strcmp(path, home)) from = strrchr(path, '/') + 1;
+        *slash = '/';
+    }
+    if (strlen(from) > 64) from = leaf; // the last part matters most
+    return clean_append(out, 0, 64, from, strlen(from), NULL);
+}
+
+// Used when the working folder says nothing: the script's name, or for "index.js" and the like its folder.
+static size_t script_label(int sort, const char *script, const char *dir, const char *home, uint8_t out[64]) {
+    if (sort == SCRIPT_NONE) return 0;
+    const char *end = script + strlen(script);
+    if (sort == SCRIPT_PATH && strstr(script, "://")) end = script + strcspn(script, "?#"); // never the query of a URL
+    while (end > script && end[-1] == '/') end--;
+    const char *base = end;
+    while (base > script && base[-1] != '/') base--;
+    size_t n = (size_t)(end - base);
+    if (sort == SCRIPT_PATH) {
+        const char *dot = NULL;
+        for (const char *c = base; c < end; c++)
+            if (*c == '.') dot = c;
+        char stem[16] = "";
+        if (dot && (size_t)(dot - base) < sizeof stem) memcpy(stem, base, (size_t)(dot - base));
+        bool itself = (n == 1 && base[0] == '.') || (n == 2 && !memcmp(base, "..", 2)); // "node ." runs a folder
+        if (itself || one_of("index main server app __main__ manage cli", stem)) {
+            char full[PATH_MAX];
+            if (strstr(script, "://") || !join_path(dir, script, full, sizeof full)) return 0;
+            if (!itself) *strrchr(full, '/') = 0;
+            return folder_label(full, home, out);
+        }
+    }
+    return clean_append(out, 0, 64, base, n, NULL);
+}
+
+static void working_folder(uint32_t pid, char out[PATH_MAX]) {
+    struct proc_vnodepathinfo v;
+    out[0] = 0;
+    if (proc_pidinfo((int)pid, PROC_PIDVNODEPATHINFO, 0, &v, sizeof v) == sizeof v)
+        strlcpy(out, v.pvi_cdir.vip_path, PATH_MAX);
+}
+
+static const char *home_folder(void) {
+    static char home[PATH_MAX]; // sampling thread only
+    if (!home[0]) {
+        struct passwd *pw = getpwuid(getuid());
+        strlcpy(home, pw && pw->pw_dir ? pw->pw_dir : "/", sizeof home);
+    }
+    return home;
+}
+
 // ---- identity of a process (computed once) -------------------------------------------------------
 
 typedef struct {
@@ -169,7 +370,22 @@ typedef struct {
     uint64_t coarse_ns, coarse_mem, coarse_at; // last ps figures; coarse_at == 0 when none
     uint64_t net_in, net_out, net_was_in, net_was_out;
     bool net_seen;
+    // What it listens on and runs; the person's own processes only.
+    bool looked;
+    uint64_t look_at, looked_cpu; // the last look (before the first: not before then), and the CPU time there
+    uint16_t ports[8];
+    uint32_t port_count, ports_any;
+    uint8_t runtime, label_len, script_len;
+    uint8_t label[64], script[64]; // script: the label to fall back on when the folder says nothing
 } entry;
+
+// The folder's name, else the script's.
+static void relabel(entry *e) {
+    char dir[PATH_MAX];
+    working_folder(e->pid, dir);
+    e->label_len = (uint8_t)folder_label(dir, home_folder(), e->label);
+    if (!e->label_len) { memcpy(e->label, e->script, e->script_len); e->label_len = e->script_len; }
+}
 
 // Whether Info.plist names a different executable than exe. Unreadable or silent plists say no.
 static bool other_main_executable(const char *bundle, size_t bundle_len, const char *exe) {
@@ -243,8 +459,20 @@ static void identify(entry *e, uint32_t uid) {
         if (!args) { args_cap = argmax(); args = malloc(args_cap); }
         size_t n = args ? read_procargs((pid_t)e->pid, args, args_cap) : 0;
         argv_iter it;
-        if (n && argv_open(args, n, &it)) e->role = role_from_args(it);
+        const char *slash = strrchr(path, '/');
+        if (uid == me) e->runtime = (uint8_t)runtime_of(slash ? slash + 1 : e->comm);
+        if (n && argv_open(args, n, &it)) {
+            e->role = role_from_args(it);
+            char script[PATH_MAX], dir[PATH_MAX];
+            int sort = e->runtime ? script_of(e->runtime, it, script, sizeof script) : SCRIPT_NONE;
+            if (sort) { // resolved now, while the folder is still the one it started in
+                working_folder(e->pid, dir);
+                e->script_len = (uint8_t)script_label(sort, script, dir, home_folder(), e->script);
+                memset_s(script, sizeof script, 0, sizeof script);
+            }
+        }
         if (n) memset_s(args, args_cap, 0, n); // it held the environment
+        if (e->runtime) relabel(e);
     }
     if (e->role == NABZ_ROLE_NONE) {
         const char *slash = strrchr(path, '/');
@@ -452,6 +680,154 @@ static void refresh_net(entry *entries, size_t count, uint64_t every_ns) {
     net_read_ns = at;
 }
 
+// ---- listening ports -----------------------------------------------------------------------------
+
+// Adds a port to the sorted set of those seen. any: bound to all interfaces.
+typedef struct { uint16_t port[256]; bool any[256]; size_t count; } port_set;
+
+static void add_port(port_set *s, uint16_t port, bool any) {
+    size_t i = 0;
+    while (i < s->count && s->port[i] < port) i++;
+    if (i < s->count && s->port[i] == port) { s->any[i] |= any; return; } // IPv4 and IPv6 are one port
+    if (s->count == 256) return;
+    memmove(s->port + i + 1, s->port + i, (s->count - i) * sizeof *s->port);
+    memmove(s->any + i + 1, s->any + i, (s->count - i) * sizeof *s->any);
+    s->port[i] = port;
+    s->any[i] = any;
+    s->count++;
+}
+
+static void listening(entry *e) {
+    static struct proc_fdinfo *fds; // sampling thread only
+    static int cap;                 // bytes
+    int got;
+    for (;;) {
+        got = fds ? proc_pidinfo((int)e->pid, PROC_PIDLISTFDS, 0, fds, cap) : 0;
+        if (fds && got < cap) break; // a full buffer may have left some out
+        int next = cap ? cap * 2 : 64 * 1024;
+        struct proc_fdinfo *grown = next <= (8 << 20) ? realloc(fds, (size_t)next) : NULL;
+        if (!grown) break;
+        fds = grown;
+        cap = next;
+    }
+    port_set set;
+    set.count = 0;
+    for (int i = 0; fds && i < got / (int)sizeof *fds; i++) {
+        struct socket_fdinfo s;
+        if (fds[i].proc_fdtype != PROX_FDTYPE_SOCKET) continue;
+        if (proc_pidfdinfo((int)e->pid, fds[i].proc_fd, PROC_PIDFDSOCKETINFO, &s, sizeof s) != sizeof s) continue;
+        if (s.psi.soi_kind != SOCKINFO_TCP || s.psi.soi_proto.pri_tcp.tcpsi_state != TSI_S_LISTEN) continue;
+        const struct in_sockinfo *in = &s.psi.soi_proto.pri_tcp.tcpsi_ini;
+        static const struct in6_addr zero;
+        bool any = in->insi_vflag & INI_IPV6 ? !memcmp(&in->insi_laddr.ina_6, &zero, sizeof zero)
+                                             : in->insi_laddr.ina_46.i46a_addr4.s_addr == 0;
+        add_port(&set, ntohs((uint16_t)in->insi_lport), any);
+    }
+    e->port_count = (uint32_t)set.count;
+    e->ports_any = 0;
+    memset(e->ports, 0, sizeof e->ports);
+    for (size_t i = 0; i < set.count && i < 8; i++) {
+        e->ports[i] = set.port[i];
+        e->ports_any |= (uint32_t)set.any[i] << i;
+    }
+}
+
+// Opening a port or changing folder takes CPU time, so a process that used none since the last look is
+// as it was. That spares most of them.
+static void look(entry *e, uint64_t at, uint64_t cpu_ns) {
+    if (at < e->look_at + (e->looked ? look_every_ns : 0) || (e->looked && cpu_ns == e->looked_cpu)) return;
+    e->looked = true;
+    e->looked_cpu = cpu_ns;
+    e->look_at = at;
+    listening(e);
+    if (e->runtime) relabel(e);
+}
+
+// ---- keeps awake ---------------------------------------------------------------------------------
+
+typedef void (*awake_fn)(void *ctx, uint32_t holder, uint32_t held_for, CFDictionaryRef assertion);
+
+static uint32_t pid_in(CFDictionaryRef d, CFStringRef key) {
+    CFTypeRef v = CFDictionaryGetValue(d, key);
+    int32_t n = 0;
+    return v && CFGetTypeID(v) == CFNumberGetTypeID() && CFNumberGetValue(v, kCFNumberSInt32Type, &n) && n > 0 ? (uint32_t)n : 0;
+}
+
+// Whether this assertion, held by another than Nabz, is why the Mac or its screen stays awake.
+static bool counts_as_awake(CFDictionaryRef a, double now) {
+    CFTypeRef type = CFDictionaryGetValue(a, CFSTR("AssertionTrueType")), level = CFDictionaryGetValue(a, kIOPMAssertionLevelKey),
+              since = CFDictionaryGetValue(a, CFSTR("AssertStartWhen"));
+    if (!type) type = CFDictionaryGetValue(a, kIOPMAssertionTypeKey);
+    // UserIsActive, background and maintenance types are not on this list.
+    if (!type || !(CFEqual(type, kIOPMAssertPreventUserIdleSystemSleep) || CFEqual(type, kIOPMAssertPreventUserIdleDisplaySleep)
+                   || CFEqual(type, CFSTR("PreventSystemSleep")) || CFEqual(type, kIOPMAssertionTypeNoIdleSleep)
+                   || CFEqual(type, kIOPMAssertionTypeNoDisplaySleep))) return false;
+    int on = 1;
+    if (level && CFGetTypeID(level) == CFNumberGetTypeID()) CFNumberGetValue(level, kCFNumberIntType, &on);
+    return on && since && CFGetTypeID(since) == CFDateGetTypeID() && now - CFDateGetAbsoluteTime(since) >= awake_age_s;
+}
+
+// Calls found for each assertion that counts. held_for is 0 when the holder speaks for itself.
+static bool awake_walk(awake_fn found, void *ctx) {
+    CFDictionaryRef all = NULL;
+    if (IOPMCopyAssertionsByProcess(&all) != kIOReturnSuccess) return false;
+    if (!all) return true; // none at all
+    CFIndex count = CFDictionaryGetCount(all);
+    const void **keys = malloc((size_t)count * 2 * sizeof *keys), **lists = keys ? keys + count : NULL;
+    if (keys) CFDictionaryGetKeysAndValues(all, keys, lists);
+    double now = CFAbsoluteTimeGetCurrent();
+    uint32_t self = (uint32_t)getpid();
+    for (CFIndex i = 0; keys && i < count; i++) {
+        int32_t holder = 0;
+        if (CFGetTypeID(keys[i]) != CFNumberGetTypeID() || !CFNumberGetValue(keys[i], kCFNumberSInt32Type, &holder)) continue;
+        if (CFGetTypeID(lists[i]) != CFArrayGetTypeID() || holder <= 0 || (uint32_t)holder == self) continue;
+        for (CFIndex k = 0; k < CFArrayGetCount(lists[i]); k++) {
+            CFDictionaryRef a = CFArrayGetValueAtIndex(lists[i], k);
+            if (CFGetTypeID(a) != CFDictionaryGetTypeID() || !counts_as_awake(a, now)) continue;
+            uint32_t held_for = pid_in(a, CFSTR("AssertionOnBehalfOfPID"));
+            if (held_for == (uint32_t)holder) held_for = 0;
+            if (held_for == self) continue;
+            // powerd holds "prevent sleep while display is on" all day; only what it holds for another says anything.
+            CFTypeRef name = CFDictionaryGetValue(a, CFSTR("Process Name"));
+            if (!held_for && name && CFEqual(name, CFSTR("powerd"))) continue;
+            found(ctx, (uint32_t)holder, held_for, a);
+        }
+    }
+    free(keys);
+    CFRelease(all);
+    return true;
+}
+
+typedef struct { uint32_t pid[128], holder[128]; size_t count; } awake_list;
+
+static void note_awake(void *ctx, uint32_t holder, uint32_t held_for, CFDictionaryRef a) {
+    (void)a;
+    awake_list *l = ctx;
+    if (l->count == 128) return;
+    l->pid[l->count] = held_for ? held_for : holder;
+    l->holder[l->count++] = holder;
+}
+
+// procs must be sorted by pid.
+static void mark_awake(nabz_proc *procs, size_t count) {
+    static awake_list list; // sampling thread only
+    static uint64_t asked_ns;
+    uint64_t at = now_ns();
+    if (!asked_ns || at - asked_ns >= awake_every_ns) {
+        asked_ns = at;
+        list.count = 0;
+        awake_walk(note_awake, &list);
+    }
+    for (size_t i = 0; i < list.count; i++) {
+        uint32_t want[2] = {list.pid[i], list.holder[i]};
+        for (int k = 0; k < 2; k++) { // the one it is held for, else, if that is gone, the holder
+            size_t lo = 0, hi = count;
+            while (lo < hi) { size_t mid = (lo + hi) / 2; if (procs[mid].pid < want[k]) lo = mid + 1; else hi = mid; }
+            if (lo < count && procs[lo].pid == want[k]) { procs[lo].flags |= NABZ_AWAKE; break; }
+        }
+    }
+}
+
 // ---- processes -----------------------------------------------------------------------------------
 
 typedef struct { uint32_t pid, index; } order;
@@ -528,6 +904,9 @@ static int32_t sample_processes(nabz_proc *procs, size_t proc_cap, uint32_t slow
         bool same = j < previous && old[j].pid == pid && old[j].start_us == start;
         if (same && strncmp(old[j].comm, k->kp_proc.p_comm, MAXCOMLEN) == 0) { *e = old[j]; continue; }
         *e = (entry){.pid = pid, .start_us = start};
+        struct timeval now;
+        gettimeofday(&now, NULL);
+        if (start + look_new_ns / 1000 > (uint64_t)now.tv_sec * 1000000 + (uint64_t)now.tv_usec) e->look_at = now_ns() + look_new_ns;
         memcpy(e->comm, k->kp_proc.p_comm, MAXCOMLEN);
         if (same) { e->coarse_ns = old[j].coarse_ns; e->coarse_mem = old[j].coarse_mem; e->coarse_at = old[j].coarse_at;
             e->net_in = old[j].net_in; e->net_out = old[j].net_out; e->net_was_in = old[j].net_was_in; e->net_was_out = old[j].net_was_out;
@@ -538,10 +917,11 @@ static int32_t sample_processes(nabz_proc *procs, size_t proc_cap, uint32_t slow
     previous = count;
 
     size_t written = count < proc_cap ? count : proc_cap;
+    uid_t self = getuid();
     bool unmeasured = false;
     for (size_t i = 0; i < written; i++) {
         const struct kinfo_proc *k = &table[sorted[i].index];
-        const entry *e = &entries[i];
+        entry *e = &entries[i];
         nabz_proc *p = &procs[i];
         *p = (nabz_proc){.pid = e->pid, .ppid = (uint32_t)k->kp_eproc.e_ppid, .resp = e->resp,
                           .uid = k->kp_eproc.e_ucred.cr_uid, .start_us = e->start_us,
@@ -559,6 +939,15 @@ static int32_t sample_processes(nabz_proc *procs, size_t proc_cap, uint32_t slow
         p->disk_read = r.ri_diskio_bytesread;
         p->disk_write = r.ri_diskio_byteswritten;
         p->energy_nj = r.ri_energy_nj;
+        p->wakeups = r.ri_interrupt_wkups; // ri_pkg_idle_wkups counts some of these a second time
+        if (p->uid == self) {
+            look(e, at, p->cpu_ns);
+            p->port_count = e->port_count;
+            p->ports_any = e->ports_any;
+            memcpy(p->ports, e->ports, sizeof p->ports);
+            p->label_len = e->label_len;
+            memcpy(p->label, e->label, e->label_len);
+        }
         struct proc_taskinfo ti;
         if (proc_pidinfo((int)e->pid, PROC_PIDTASKINFO, 0, &ti, sizeof ti) == sizeof ti)
             p->threads = (uint32_t)ti.pti_threadnum;
@@ -576,6 +965,7 @@ static int32_t sample_processes(nabz_proc *procs, size_t proc_cap, uint32_t slow
         p->cpu_at_ns = e->coarse_at;
         p->mem = e->coarse_mem;
     }
+    mark_awake(procs, written);
     return (int32_t)written;
 }
 
@@ -951,4 +1341,36 @@ int32_t nabz_detail(uint32_t pid, uint64_t start_us, uint8_t *out, size_t cap) {
         free(buf);
     }
     return still_is(pid, start_us) ? (int32_t)used : 0; // the pid may have been reused while we read
+}
+
+typedef struct { uint32_t pid; bool own; double since; CFStringRef name; } reason;
+
+static void pick_reason(void *ctx, uint32_t holder, uint32_t held_for, CFDictionaryRef a) {
+    reason *r = ctx;
+    if (held_for != r->pid && holder != r->pid) return;
+    if (held_for && held_for != r->pid) { // the holder answers only when the other one is gone
+        int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)held_for};
+        struct kinfo_proc k;
+        size_t n = sizeof k;
+        if (sysctl(mib, 4, &k, &n, NULL, 0) != 0 || n == sizeof k) return;
+    }
+    CFTypeRef name = CFDictionaryGetValue(a, kIOPMAssertionNameKey);
+    if (!name || CFGetTypeID(name) != CFStringGetTypeID()) return;
+    // Its own words before those held in its name, then the newest.
+    bool own = !held_for;
+    double since = CFDateGetAbsoluteTime(CFDictionaryGetValue(a, CFSTR("AssertStartWhen")));
+    if (r->name && (r->own > own || (r->own == own && r->since >= since))) return;
+    if (r->name) CFRelease(r->name);
+    *r = (reason){r->pid, own, since, CFRetain(name)};
+}
+
+// Any thread: locals only.
+int32_t nabz_awake_reason(uint32_t pid, uint8_t *out, size_t cap) {
+    reason r = {.pid = pid};
+    if (!pid || !cap || pid == (uint32_t)getpid() || !awake_walk(pick_reason, &r) || !r.name) return 0;
+    UInt8 text[512];
+    CFIndex len = 0; // stops at a whole character when the name is longer
+    CFStringGetBytes(r.name, CFRangeMake(0, CFStringGetLength(r.name)), kCFStringEncodingUTF8, '?', false, text, sizeof text, &len);
+    CFRelease(r.name);
+    return (int32_t)clean_append(out, 0, cap < INT32_MAX ? cap : INT32_MAX, (const char *)text, (size_t)len, NULL);
 }
