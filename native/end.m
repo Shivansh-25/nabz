@@ -66,3 +66,21 @@ uint32_t nabz_end(uint32_t pid, uint64_t start_us, uint32_t force) {
         return errno == ESRCH ? NABZ_END_GONE : NABZ_END_FAILED;
     }
 }
+
+uint32_t nabz_show_app(uint32_t pid, uint64_t start_us) {
+    @autoreleasepool {
+        if (!nabz_alive(pid, start_us)) return 0;
+        NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)pid];
+        if (!app || app.terminated || app.activationPolicy != NSApplicationActivationPolicyRegular) return 0;
+        if (app.hidden) [app unhide];
+        if (@available(macOS 14.0, *)) {
+            // Only the app in front may hand the front to another.
+            [NSApp yieldActivationToApplication:app];
+            return [app activateFromApplication:NSRunningApplication.currentApplication options:NSApplicationActivateAllWindows];
+        }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations" // before macOS 14 this is the way
+        return [app activateWithOptions:NSApplicationActivateAllWindows | NSApplicationActivateIgnoringOtherApps];
+#pragma clang diagnostic pop
+    }
+}

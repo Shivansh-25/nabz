@@ -136,21 +136,26 @@ test "vim: / types into the search, Return goes back to the list, Esc clears" {
 
 test "choices survive a restart, nonsense does not" {
     let a = nabz.App {}
-    a.restore([nabz.UNSET; 14])
+    a.restore([nabz.UNSET; 23])
     assert a.settings == nabz.Settings {} && a.pace == 1 && a.lens == .Cpu && a.sort == .Cpu
     a.act(.Pace(2))
     a.act(.Look(.Disk))
     a.act(.SortBy(.Write))
-    a.act(.Choose(.Still, true))
+    a.act(.Wear(.Dither))
+    a.act(.Cells(.Columns))
+    a.act(.Scenery(.Horizon))
     a.act(.Bar(.Memory))
     a.act(.BarPace(3))
     let b = nabz.App {}
     b.restore(a.prefs())
-    assert b.pace == 2 && b.lens == .Disk && b.sort == .Write && b.settings.still && b.settings.bar == .Memory && b.settings.bar_pace == 3
-    b.restore([99; 14])
+    assert b.pace == 2 && b.lens == .Disk && b.sort == .Write && b.settings.look == .Dither && b.settings.cores == .Columns && b.settings.scene == .Horizon && b.settings.bar == .Memory && b.settings.bar_pace == 3
+    b.restore([99; 23])
     assert b.pace == 2 && b.lens == .Disk && b.sort == .Write
     // A sort of another tile has no column here.
-    b.restore([0, 0, 0, 0, 1, 0, 0, 6, -5, 3, 5, 7, 9, 0])
+    let odd = [0i32; 23]
+    let had = [0i32, 0, 0, 0, 1, 0, 0, 6, -5, 3, 5, 7, 9]
+    for i in 0..had.len { odd[i] = had[i] }
+    b.restore(odd)
     assert b.sorts[0] == .Cpu && b.sorts[1] == .Memory
 }
 

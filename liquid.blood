@@ -1,12 +1,12 @@
 /// Derived from Leech, Copyright (c) 2026 Cyril Tovena, MIT; see THIRD_PARTY.md
 ///
-/// Metal shaders: one quad per vessel, bar, drop, halo or history segment, with the state of the
+/// Metal shaders: one quad per vessel, bar, mark, halo or history segment, with the state of the
 /// liquid in the quad's colours. Without them every mark has a flat stand-in.
 namespace nabz
 
 pub const VESSEL: u32 = 1
 pub const HALO: u32 = 2
-pub const DROP: u32 = 3
+pub const LOGO: u32 = 3
 pub const TRACE: u32 = 4
 /// How far a halo reaches around its vessel, in points.
 pub const REACH: f32 = 34.0
@@ -24,7 +24,8 @@ pub fn dress(sh: ui.Window) -> bool needs { Skin } {
     if std.os.target_os() != 1 { return false }
     let host = sh.core.host_handle()
     Skin.register(host, VESSEL, SHADER, "vessel_fs") == VESSEL && Skin.register(host, HALO, SHADER, "halo_fs") == HALO
-        && Skin.register(host, DROP, SHADER, "drop_fs") == DROP && Skin.register(host, TRACE, SHADER, "trace_fs") == TRACE
+        && Skin.register(host, LOGO, SHADER, "logo_fs") == LOGO && Skin.register(host, TRACE, SHADER, "trace_fs") == TRACE
+        && register_marks(host)
 }
 
 /// Registers New York for the wordmark and the large numbers.
@@ -216,65 +217,22 @@ fragment QuadFOut halo_fs(NABZ_IN) {
     return QuadFOut { float4(c, 0.0f), float4(0.0f) };
 }
 
-// The drop: filled to fill.x. A negative fill.x is the wordmark's solid drop.
-fragment QuadFOut drop_fs(NABZ_IN) {
+// The mark beside the wordmark, as design/logo draws it in 24 units: one pulse and a dot.
+static float stroke_d(float2 p, float2 a, float2 b) {
+    float2 ab = b - a, ap = p - a;
+    return length(ap - ab * clamp(dot(ap, ab) / dot(ab, ab), 0.0f, 1.0f));
+}
+fragment QuadFOut logo_fs(NABZ_IN) {
     NABZ_CLIP
-    float2 size = q.rect.zw, p = pt - q.rect.xy, uv = p / size;
-    float level = float(q.fill.x) - 1.0f;
-    float t = float(q.border.x) - 1.0f;
-    float3 red = float3(.94, .009, .031), light = float3(1, .39, .25), c = float3(0);
-    if (level < 0.f) {
-        float2 h = (uv - float2(.5, .635)) * float2(1.f, 1.065f);
-        float neck = saturate(-h.y / .65f);
-        float r = .361f * (1.f - smoothstep(0.f, 1.f, neck));
-        float d = h.y < 0.f ? abs(h.x) - r : length(h) - .361f;
-        cover *= 1.f - smoothstep(-.022f, .016f, d);
-        c = mix(float3(1, .125, .11), float3(.24, .0005, .014), smoothstep(.20f, .93f, uv.y + .23f * h.x));
-        c += float3(.28, .001, .04) * exp(-abs(uv.y - .44f) * 7.f);
-        float arc = abs(length(h) - .245f);
-        c += float3(1.f, .72f, .62f) * (1.f - smoothstep(.011f, .039f, arc)) * smoothstep(.04f, .11f, -h.x) * smoothstep(-.15f, -.076f, h.y);
-    } else {
-        // A rounded belly and a taper with a continuous tangent at the equator.
-        float2 h = (uv - float2(.5, .615)) * float2(1.f, 1.145f);
-        float neck = saturate(-h.y / .67f);
-        float radius = .364f * (1.f - neck * neck * (2.14f - 1.14f * neck));
-        float d = h.y < 0.f ? (abs(h.x) - radius) * .85f : length(h) - .364f;
-        d = max(d, -h.y - .67f);
-        cover *= 1.f - smoothstep(-.008f, .008f, d);
-        float edge = max(-d, 0.f);
-        float x = h.x / max(.014f, radius);
-        float surface = .936f - .896f * level;
-        float sw = min(1.f, min(level, 1.f - level) * 12.f);
-        surface += sw * (.018f * sin(6.7f * uv.x + PI2 * .5f * t) + .010f * sin(10.f * uv.x - 2.35619f * t) - .026f * x * x);
-        float lip = .041f * sqrt(saturate(1.f - x * x)) * sw;
-        float depth = uv.y - surface;
-        float wet = smoothstep(-.006f, .006f, depth + lip) * step(.0001f, level);
-        float ridge = exp(-abs(depth - lip) * 145.f);
-        float spec = exp(-abs(depth + lip) * 108.f);
-        // Dark translucent glass with a soft reflection on each shoulder.
-        c = float3(.018, .001, .005) + float3(.118, .005, .014) * (.45f + .4f * x);
-        c += float3(.24, .044, .054) * exp(-9.f * edge) * smoothstep(.2f, .72f, -x);
-        float3 wine = mix(float3(.93, .006, .026), float3(.19, .0009, .009), smoothstep(.0f, .45f, depth));
-        wine += red * .39f * exp(-abs(h.y - .277f) * 14.f);
-        wine *= .54f + .46f * smoothstep(.0f, .096f, edge);
-        float3 face = mix(float3(1, .039, .055), float3(1, .30, .23), saturate(.48f - x * .48f));
-        wine = mix(wine, face, 1.f - smoothstep(-.004f, .005f, depth - lip));
-        c = mix(c, wine + light * (.43f * ridge + .49f * spec), wet);
-        for (int j = 0; j < 7; j++) {
-            float u0 = float(j) * .618034f;
-            float age = fract(t * .25f + u0);
-            float2 bubble = float2(.5f + .24f * sin(u0 * 18.f + age * 2.f), mix(.925f, surface + .05f, age));
-            float dist = length((uv - bubble) * size);
-            c += float3(1, .35, .23) * exp(-dist * dist * .88f) * wet * sin(age * 3.14159f);
-        }
-        // Two curved rectangular light sources reflected by the outer glass.
-        float left = smoothstep(.18f, .31f, -h.x + .19f * neck) * smoothstep(.21f, .31f, uv.y) * (1.f - smoothstep(.50f, .57f, uv.y));
-        float right = smoothstep(.1f, .23f, h.x) * smoothstep(.60f, .68f, uv.y) * (1.f - smoothstep(.80f, .85f, uv.y));
-        float shine = exp(-pow(abs(edge - .050f) * 84.f, 2.f)) * left + exp(-pow(abs(edge - .064f) * 82.f, 2.f)) * right;
-        c += float3(1, .72, .64) * shine * .89f;
-        c += float3(.97, .105, .094) * exp(-edge * 112.f);
-        c += float3(.53, .105, .09) * exp(-abs(edge - .029f) * 96.f) * smoothstep(.14f, .34f, h.y);
-    }
+    float unit = q.rect.z / 24.0f;
+    float2 p = (pt - q.rect.xy) / unit;
+    float d = min(min(stroke_d(p, float2(2.0f, 16.0f), float2(6.0f, 16.0f)), stroke_d(p, float2(6.0f, 16.0f), float2(9.5f, 5.5f))),
+                  min(stroke_d(p, float2(9.5f, 5.5f), float2(14.5f, 16.0f)), stroke_d(p, float2(14.5f, 16.0f), float2(16.0f, 16.0f))));
+    d = min(d - 1.1f, length(p - float2(20.5f, 16.0f)) - 1.85f);
+    cover *= saturate((aa - d * unit) / (2.0f * aa));
+    if (cover <= 0.001f) discard_fragment();
+    // The colour comes with the quad: red beside the wordmark, grey in an empty list.
+    float3 c = float3(q.fill.xyz);
     return quad_over(float4(c * cover, cover));
 }
 

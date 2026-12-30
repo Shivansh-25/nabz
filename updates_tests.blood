@@ -1,0 +1,173 @@
+namespace nabz
+
+priv fn with(move u: Update) -> App {
+    let a = model()
+    a.version = "0.3.0"
+    a.update_arrived(move u)
+    a
+}
+
+priv fn says(state: u32, why: u32 = 0, percent: u32 = 0, version: str = "0.3.1") -> UpdateRow {
+    with(Update { state, why, percent, version: version.clone() }).update_row()
+}
+
+priv fn row_text(r: UpdateRow) -> str { "${r.words} | ${r.action}${if r.notes { " | Notes" } else { "" }}" }
+
+test "a version is kept as a number and said again, and what is no version is not" {
+    assert version_code("0.3.1") == 3001 && version_code("12.0") == 12000000 && version_code("1.2.3") == 1002003
+    assert version_text(3001) == "0.3.1" && version_text(version_code("12.4.0")) == "12.4.0"
+    assert version_code("") == 0 && version_code("3") == 0 && version_code("1.x") == 0 && version_code("1..2") == 0 && version_code("1.2000") == 0
+}
+
+test "what the updater sends is read as it is" {
+    let r = RawUpdate { state: U_DOWNLOADING, percent: 47, mode: UPDATE_TELL, flags: UPDATE_DISMISSED }
+    for i in 0..5u64 { r.version[i] = "0.3.1".byte(i) }
+    let u = update_of(r)
+    assert u.state == U_DOWNLOADING && u.percent == 47 && u.mode == UPDATE_TELL && u.flags == UPDATE_DISMISSED && u.version == "0.3.1"
+}
+
+test "the line under Updates says where the updater stands, and what there is to do" {
+    assert row_text(says(U_IDLE)) == "Version 0.3.0 | Check now"
+    assert row_text(says(U_CHECKING)) == "Checking… | Check now" && says(U_CHECKING).waiting
+    assert row_text(says(U_CURRENT)) == "0.3.0 is up to date | Check now"
+    assert row_text(says(U_FOUND)) == "0.3.1 is out | Install | Notes"
+    assert row_text(says(U_DOWNLOADING, 0, 47)) == "Downloading 0.3.1… 47% | Cancel"
+    assert row_text(says(U_DOWNLOADING, 0, 100)) == "Preparing 0.3.1… | "
+    assert row_text(says(U_READY)) == "0.3.1 ready | Restart now"
+    assert row_text(says(U_INSTALLING)) == "Restarting… | "
+    assert row_text(says(U_FAILED, WHY_DID_NOT_OPEN)) == "0.3.1 didn't start; skipped | Try again"
+    assert row_text(says(U_FAILED, WHY_SIGNATURE)) == "Could not verify 0.3.1 | Try again"
+    for why in [WHY_SWAP, WHY_STAYED] { assert row_text(says(U_FAILED, why)) == "Update failed | Try again" && says(U_FAILED, why).act == .Install }
+    assert row_text(says(U_FAILED, WHY_SPACE)) == "Could not save it. Disk full? | Try again" && says(U_FAILED, WHY_SPACE).act == .Install
+    assert row_text(says(U_FAILED, WHY_BUSY)) == "Another Nabz is open | Try again" && says(U_FAILED, WHY_BUSY, 0, "").act == .Check
+    assert row_text(says(U_FAILED, WHY_OFFLINE)) == "Download failed | Try again"
+    assert row_text(says(U_FAILED, WHY_SERVER)) == "Download failed | Try again"
+    assert row_text(says(U_FAILED, WHY_SERVER, 0, "")) == "Check failed | Try again" && says(U_FAILED, WHY_SERVER, 0, "").act == .Check
+    assert row_text(says(U_FAILED, WHY_OFFLINE, 0, "")) == "Offline | Check now"
+    assert row_text(says(U_CANNOT, WHY_TRANSLOCATED)) == "Move Nabz to Applications to update | Open page"
+    assert row_text(says(U_CANNOT, WHY_MACOS)) == "0.3.1 needs a newer macOS | Open page"
+    // Nothing to check it with: it is still there to be fetched by hand.
+    assert row_text(says(U_CANNOT, WHY_UNSIGNED)) == "0.3.1 is out | Open page" && row_text(says(U_CANNOT, WHY_NO_KEY)) == "0.3.1 is out | Open page"
+    assert row_text(says(U_CANNOT, WHY_NO_KEY, 0, "")) == "This copy cannot update itself | Open page"
+    for why in [WHY_NOT_APP, WHY_PERMISSION, WHY_VOLUME] { assert row_text(says(U_CANNOT, why)) == "Cannot update from this folder | Open page" }
+    assert row_text(says(U_CANNOT, WHY_READONLY)) == "Move Nabz to Applications to update | Open page"
+    assert row_text(says(U_CANNOT, WHY_CHANGED)) == "The app changed. Reopen Nabz | Open page"
+    assert row_text(says(U_OFFLINE)) == "Offline | Check now"
+    assert says(U_FOUND).act == .Install && says(U_DOWNLOADING).act == .Cancel && says(U_CANNOT, WHY_PERMISSION).act == .Page && says(U_IDLE).act == .Check
+}
+
+test "one notice at a time, the most pressing first" {
+    let a = with(Update { state: U_READY, mode: UPDATE_AUTO, flags: UPDATE_INTRODUCE, version: "0.3.1" })
+    a.happened(.RolledBack, "0.3.1", 100)
+    let .Some(n) = a.notice() else { assert false; return }
+    assert n.words == "0.3.1 didn't start, kept 0.3.0" && n.action == ""
+    a.act(.Notice(.Dismiss))
+    let .Some(n) = a.notice() else { assert false; return }
+    assert n.words == "Nabz now updates itself" && n.action == "Change" && n.close == "OK" && n.closes == .Ok
+    a.act(.Notice(.Ok))
+    assert a.update.flags & UPDATE_INTRODUCE == 0 && a.todo.len() == 1
+    a.happened(.Updated, "0.2.0", 100)
+    let .Some(n) = a.notice() else { assert false; return }
+    assert n.words == "Updated to 0.3.0" && n.action == "What's new" && n.act == .Page
+    a.act(.Notice(.Page))
+    let .Some(n) = a.notice() else { assert false; return }
+    assert n.words == "0.3.1 ready" && n.action == "Restart now" && n.act == .Install
+    // Put away, it says nothing more about this version, and the download stays.
+    a.act(.Notice(.Dismiss))
+    assert a.notice().is_none() && a.update.state == U_READY
+}
+
+test "a version found is told of only when asked to, and Dismiss means not this one" {
+    let a = with(Update { state: U_FOUND, mode: UPDATE_AUTO, version: "0.3.1" })
+    assert a.notice().is_none()
+    a.update_arrived(Update { state: U_FOUND, mode: UPDATE_TELL, version: "0.3.1" })
+    let .Some(n) = a.notice() else { assert false; return }
+    assert n.words == "0.3.1 is out" && n.linked && n.action == "Install"
+    a.act(.Notice(.Dismiss))
+    assert a.notice().is_none() && a.todo.len() == 1 && a.todo[0] is .Update(_)
+}
+
+test "whoever asked to be told hears of a version this copy cannot install" {
+    let a = with(Update { state: U_CANNOT, why: WHY_READONLY, mode: UPDATE_TELL, version: "0.3.1" })
+    a.take(reading(1000, []))
+    let .Some(n) = a.notice() else { assert false; return }
+    assert n.words == "0.3.1 is out" && n.action == "Open page" && n.act == .Page
+    assert std.text.contains(a.menu_text(false), "Update to 0.3.1…")
+    a.act(.Notice(.Page))
+    assert a.notice().is_some() && a.todo.len() == 1
+    a.act(.Notice(.Dismiss))
+    assert a.notice().is_none() && a.todo.len() == 2
+    // One that needs a newer macOS is not there to be had.
+    let b = with(Update { state: U_CANNOT, why: WHY_MACOS, mode: UPDATE_TELL, version: "0.3.1" })
+    b.take(reading(1000, []))
+    assert b.notice().is_none() && !std.text.contains(b.menu_text(false), "Update to")
+}
+
+test "the updater's record is laid out as native/nabz.h says" {
+    assert std.mem.size_of<RawUpdate>() == 56
+}
+
+test "Change on the first note opens Settings" {
+    let a = with(Update { mode: UPDATE_AUTO, flags: UPDATE_INTRODUCE })
+    a.act(.Notice(.Change))
+    assert a.sheet == .Settings && a.notice().is_none()
+}
+
+test "Updated to stays a day once seen, a week if never" {
+    let a = with(Update {})
+    a.happened(.Updated, "0.2.0", 1000)
+    a.note_seen(2000)
+    a.note_seen(3000)
+    a.expire_note(2000 + SEEN_KEPT_S - 1)
+    assert a.notice().is_some()
+    a.expire_note(2000 + SEEN_KEPT_S)
+    assert a.notice().is_none()
+    a.happened(.Updated, "0.2.0", 1000)
+    a.expire_note(1000 + UNSEEN_KEPT_S - 1)
+    assert a.notice().is_some()
+    a.expire_note(1000 + UNSEEN_KEPT_S)
+    assert a.notice().is_none()
+    // That a version did not start waits to be read.
+    a.happened(.RolledBack, "0.3.1", 1000)
+    a.expire_note(1000 + 2 * UNSEEN_KEPT_S)
+    assert a.notice().is_some()
+}
+
+test "Nabz restarts into an update only when nothing of yours is in hand" {
+    let a = with(Update {})
+    assert a.quiet(false, false)
+    assert !a.quiet(true, false) && !a.quiet(false, true)
+    a.sheet = .Settings
+    assert !a.quiet(false, false)
+    a.sheet = .Keys
+    assert !a.quiet(false, false)
+    a.sheet = .None
+    a.query = "node"
+    assert !a.quiet(false, false)
+    a.query = ""
+    a.marked = true
+    assert !a.quiet(false, false)
+    a.marked = false
+    a.rewound = true
+    assert !a.quiet(false, false)
+    a.rewound = false
+    a.ending.stage = .Ask
+    assert !a.quiet(false, false)
+    a.ending.stage = .Idle
+    a.apps.lines.push(AppLine { pid: 5, asked_s: 1.0 })
+    assert !a.quiet(false, false)
+    a.apps.lines[0].asked_s = STILL_AFTER + 1.0
+    assert !a.quiet(false, false)
+    a.apps.lines[0].asked_s = STILL_AFTER + 61.0
+    assert a.quiet(false, false)
+}
+
+test "the updater is told only what the person did" {
+    let a = with(Update { flags: UPDATE_INTRODUCE })
+    a.act(.UpdateMode(UPDATE_TELL))
+    assert a.update.mode == UPDATE_TELL && a.update.flags & UPDATE_INTRODUCE == 0
+    a.act(.UpdateMode(7))
+    a.act(.Update(.Check))
+    a.act(.Update(.Cancel))
+    assert a.todo.len() == 3
+}

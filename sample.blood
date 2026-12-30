@@ -13,12 +13,15 @@ pub const AWAKE: u32 = 64
 pub const ACTIVE: u32 = 1
 pub const CLOSED: u32 = 2
 pub const OPENING: u32 = 4
+pub const MENU_OPEN: u32 = 8
+pub const REDUCE_MOTION: u32 = 16
 
 /// From `Native.chosen`: something in the menu that is not a process. Also the tags of its status lines.
 pub const TAG_SETTINGS: u32 = 0xffffffff
 pub const TAG_NIGHT: u32 = 0xfffffffe
-pub const TAG_DESK: u32 = 0xfffffffd
-pub const TAG_NEWS: u32 = 0xfffffffc
+pub const TAG_APPS: u32 = 0xfffffffd
+pub const TAG_UPDATE: u32 = 0xfffffffc
+pub const TAG_RESTART: u32 = 0xfffffffb
 
 pub const MAX_CORES: u64 = 64
 pub const MAX_PROCS: u64 = 8192
@@ -65,6 +68,10 @@ pub struct Night { slept_s: u64 = 0, woke_us: u64 = 0, before: u32 = 0, after: u
 @derive(Copy) @repr(C)
 pub struct DeskApp { pid: u32 = 0, unused_s: u32 = 0, start_us: u64 = 0 }
 
+/// What the updater says, as `nabz_update` in native/nabz.h.
+@derive(Copy) @repr(C)
+pub struct RawUpdate { state: u32 = 0, why: u32 = 0, percent: u32 = 0, mode: u32 = 2, flags: u32 = 0, pad: u32 = 0, version: [u8; 32] = [0u8; 32] }
+
 pub shareable extern service Native {
     fn sample(mut sys: System, mut cores: [RawCore], mut procs: [RawProc], slow: u32) -> i32 = "nabz_sample"
     fn detail(pid: u32, start_us: u64, mut out: [u8]) -> i32 = "nabz_detail"
@@ -85,7 +92,11 @@ pub shareable extern service Native {
     fn set_login(on: u32) -> u32 = "nabz_set_login"
     fn watch_launch() = "nabz_watch_launch"
     fn quit_on_close(on: u32) = "nabz_quit_on_close"
-    fn menu(text: [u8], pressure: u32, level: f32) = "nabz_menu"
+    /// `dot`: the round pressure dot shows beside the text.
+    fn menu(text: [u8], pressure: u32, dot: u32) = "nabz_menu"
+    /// This copy's version. 0 for a bare binary.
+    fn version(mut out: [u8]) -> u32 = "nabz_version"
+    fn show_app(pid: u32, start_us: u64) -> u32 = "nabz_show_app"
     fn awake_reason(pid: u32, mut out: [u8]) -> i32 = "nabz_awake_reason"
     fn watch_life() = "nabz_watch_life"
     fn last_night(mut out: Night) = "nabz_last_night"
@@ -93,10 +104,17 @@ pub shareable extern service Native {
     fn copy(text: [u8]) = "nabz_copy"
     fn reveal(pid: u32, start_us: u64) -> u32 = "nabz_reveal"
     fn open_port(port: u32) = "nabz_open_port"
-    fn news_on(on: u32) = "nabz_news_on"
-    fn news(mut out: [u8]) -> i32 = "nabz_news"
-    fn news_open() = "nabz_news_open"
-    fn news_dismiss() = "nabz_news_dismiss"
+    fn update_start() = "nabz_update_start"
+    fn update_state(mut out: RawUpdate) = "nabz_update_state"
+    fn update_set_mode(mode: u32) = "nabz_update_set_mode"
+    fn update_check() = "nabz_update_check"
+    fn update_install() = "nabz_update_install"
+    fn update_cancel() = "nabz_update_cancel"
+    fn update_quiet() = "nabz_update_quiet"
+    fn update_introduced() = "nabz_update_introduced"
+    fn update_dismiss() = "nabz_update_dismiss"
+    fn update_page() = "nabz_update_page"
+    fn update_happened(mut out: [u8]) -> u32 = "nabz_update_happened"
     fn can_end(pid: u32, start_us: u64) -> u32 = "nabz_can_end"
     /// The one call that acts on another process. native/end.m lists what it refuses.
     fn end(pid: u32, start_us: u64, force: u32) -> u32 = "nabz_end"

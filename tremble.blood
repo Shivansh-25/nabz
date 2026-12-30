@@ -44,7 +44,7 @@ pub fn App.tremble(a: App, i: u64) -> f32 {
     a.shake.amp * swell(a.shake.age) * weight(a.vessels[i].goal)
 }
 
-priv fn App.may_tremble(a: App) -> bool { a.liquid && !a.settings.still && !a.paused && !a.covered && a.resting == 0 && !a.rewound }
+priv fn App.may_tremble(a: App) -> bool { !a.plain() && !a.reduced && !a.paused && !a.covered && a.resting == 0 && !a.rewound }
 
 /// Starts a burst for the reading just taken, if it is worth seeing.
 pub fn App.start_tremble(mut a: App) {

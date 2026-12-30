@@ -36,6 +36,8 @@ hdiutil create -quiet -volname Nabz -srcfolder "$stage/root" -fs HFS+ -format UD
 # A bare file name, so `shasum -a 256 -c` works wherever both files are downloaded.
 (cd "$stage" && shasum -a 256 "$name" > "$name.sha256")
 
+# A signature of an earlier image does not fit this one.
+rm -f "dist/$name.sig"
 mv -f "$stage/$name" "dist/$name"
 mv -f "$stage/$name.sha256" "dist/$name.sha256"
-echo "Created $PWD/dist/$name"
+echo "Created $PWD/dist/$name. For the updater to take it: scripts/sign.sh"

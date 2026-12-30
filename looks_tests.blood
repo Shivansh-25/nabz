@@ -1,0 +1,304 @@
+/// Trace and Dither: what 0.2 stored carries over, nothing overlaps at any size, motion ends, and a
+/// click picks the row that is seen.
+namespace nabz.shots
+
+test "0.2's Still becomes Trace, everyone else keeps Liquid, and the new keys come last" {
+    let old: [str; 14] = ["quitOnClose", "menuShows", "stayLive", "still", "pace", "shape", "lens", "sortCpu", "sortMemory", "sortDisk", "sortNetwork", "sortBattery", "menuPace", "news"]
+    for i in 0..old.len { assert nabz.PREFS[i] == old[i] }
+    assert nabz.PREFS[14] == "look" && nabz.PREFS[15] == "cores" && nabz.PREFS[16] == "scene"
+    assert nabz.PREFS[17] == "pressureDot"
+    let stored: [i32; 23] = [nabz.UNSET; 23]
+    let a = nabz.App {}
+    a.restore(stored)
+    assert a.settings.look == .Liquid && a.settings.cores == .Scopes && a.settings.scene == .Pulse
+    stored[3] = 0
+    a.restore(stored)
+    assert a.settings.look == .Liquid
+    stored[3] = 1
+    a.restore(stored)
+    assert a.settings.look == .Trace
+    // A look chosen since wins over the old switch.
+    stored[14] = 0
+    a.restore(stored)
+    assert a.settings.look == .Liquid
+    stored[14] = 2
+    stored[15] = 1
+    stored[16] = 1
+    a.restore(stored)
+    assert a.settings.look == .Dither && a.settings.cores == .Columns && a.settings.scene == .Horizon
+    let kept = a.prefs()
+    assert kept[3] == nabz.UNSET
+    let b = nabz.App {}
+    b.restore(kept)
+    assert b.settings.look == .Dither && b.settings.cores == .Columns && b.settings.scene == .Horizon
+}
+
+/// Where core `i` is drawn. Its row or its kind is named by a core at or before it.
+priv fn core_at(scene: ui.Scene<nabz.Msg>, i: u64, columns: bool) -> ui.Rect {
+    let cores = root("left").child("cores")
+    for first in 0..i + 1 {
+        let id = if columns { cores.child("kind").index(first).child("bars").index(i) } else { cores.child("row").index(first).index(i) }
+        if scene.rect_of(id) is .Some(r) { return r }
+    }
+    assert false
+    ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+}
+
+priv fn apart(a: ui.Rect, b: ui.Rect) -> bool { a.x + a.w <= b.x + 0.1 || b.x + b.w <= a.x + 0.1 || a.y + a.h <= b.y + 0.1 || b.y + b.h <= a.y + 0.1 }
+
+priv fn within(inner: ui.Rect, outer: ui.Rect) -> bool { inner.x >= outer.x - 0.5 && inner.y >= outer.y - 0.5 && inner.x + inner.w <= outer.x + outer.w + 0.5 && inner.y + inner.h <= outer.y + outer.h + 0.5 }
+
+/// Gives the machine `n` cores of `kinds` kinds, the fast ones fewest.
+priv fn cores_of(mut a: nabz.App, n: u64, kinds: u64) {
+    let fast = if kinds == 1 { n } else { n / (kinds + 1) }
+    let slow = if kinds == 3 { n / 4 } else { 0u64 }
+    let loads: Vec<f32> = []
+    let names: Vec<str> = []
+    for i in 0..n {
+        loads.push(((i * 37) % 101).to_f32() / 100.0)
+        names.push(if i < fast { "Super" } else if i < n - slow { "Performance" } else { "Efficiency" })
+    }
+    a.snap.loads = move loads
+    a.snap.kinds = move names
+}
+
+test "cores never overlap in Trace and Dither, at any window size, core count or number of kinds" {
+    for (w, h) in [(960.0f32, 640.0f32), (1240.0, 820.0), (1790.0, 1120.0)] {
+        let app = nabz.App { w, h }
+        stage(mut app, "trace-default")
+        let sh = ui.Window.headless(.Dark)
+        let scene = ui.Scene.open<nabz.Msg>(2048, w, h)
+        let now: u64 = 0
+        for columns in [false, true] {
+            app.settings.cores = if columns { .Columns } else { .Scopes }
+            for n in 8u64..29u64 {
+                for kinds in 1u64..4u64 {
+                    cores_of(mut app, n, kinds)
+                    // Dither lays out as Trace does; taken in turn, each sees every count.
+                    app.settings.look = if (n + kinds) % 2 == 0 { .Trace } else { .Dither }
+                    now += 16_666_667
+                    send(mut scene, mut sh, mut app, .Tick { now_ns: now })
+                    let band = drawn(scene, root("left").child("cores"))
+                    let tools = drawn(scene, root("left").child("tools"))
+                    assert band.y + band.h <= tools.y + 0.5 && band.x + band.w <= w - nabz.PANEL_W + 0.5
+                    let seen: Vec<ui.Rect> = []
+                    for i in 0..n {
+                        let r = core_at(scene, i, columns)
+                        // 28 columns of one kind in the narrowest window are 16.7 wide.
+                        assert r.w >= 16.0 && r.h >= 18.0 && within(r, band)
+                        for k in 0..seen.len() { assert apart(r, seen[k]) }
+                        seen.push(r)
+                    }
+                    // The list keeps room for rows.
+                    let list = drawn(scene, root("left").child("listrow"))
+                    assert list.h >= 6.0 * 24.0 && list.y + list.h <= h
+                }
+            }
+        }
+    }
+}
+
+test "Trace's and Dither's extra settings stay inside a low window, clear of each other, and a click picks each" {
+    provide { std.sys.Host, ui.WindowHost } {
+        for (w, h) in [(960.0f32, 640.0f32), (1240.0, 820.0)] {
+            for name in ["trace-settings", "dither-settings"] {
+                let sh = ui.Window.open(w, h, "Nabz test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless)
+                assert sh.is_open()
+                defer sh.close()
+                nabz.load_font(mut sh)
+                let app = nabz.App { w, h }
+                stage(mut app, name)
+                let scene = ui.Scene.open<nabz.Msg>(2048, w, h)
+                show(mut scene, mut sh, mut app, .Tick { now_ns: 16_666_667 })
+                show(mut scene, mut sh, mut app, .Tick { now_ns: 500_000_000 })
+                let dither = app.settings.look == .Dither
+                let sheet = root("sheet")
+                let done = drawn(scene, sheet.child("top").child("done"))
+                let below = done.y + done.h
+                for key in ["look", "cores", "scene", "bar", "dot", "barpace", "pace", "rest", "close", "login", "updates"] {
+                    let row = drawn(scene, setting(key))
+                    assert row.y >= below - 0.5
+                    below = row.y + row.h
+                    // The answers' own box: a row that does not apply has no click areas.
+                    let left = drawn(scene, setting(key).child("side")).x
+                    for part in ["name", "note"] {
+                        let r = drawn(scene, setting(key).child("what").child(part))
+                        assert r.x + r.w <= left + 10.5 && r.y + r.h <= row.y + row.h + 0.5
+                    }
+                    assert scene.rect_of(setting(key).child("side").child("t").child("t0")).is_some() == (key != "scene" || dither)
+                }
+                for note in ["private", "kept"] {
+                    let r = drawn(scene, setting(note))
+                    assert r.y >= below - 0.5 && r.y + r.h <= h - 12.0 && r.x + r.w <= done.x + done.w + 0.5
+                }
+                pick_each(mut scene, mut sh, mut app, "cores", 2)
+                if dither { pick_each(mut scene, mut sh, mut app, "scene", 2) }
+            }
+        }
+    }
+}
+
+/// The next reading: every core busier, and the list in another order.
+priv fn next_reading(mut a: nabz.App) {
+    let s = a.snap.clone()
+    s.at_s += 2
+    for i in 0..s.loads.len() { s.loads[i] = 1.0 - s.loads[i] }
+    for i in 0..s.procs.len() { s.procs[i].cpu = (i % 97).to_f32() }
+    a.take(move s)
+}
+
+test "after a reading everything lands within 0.3 s, and then no frame is asked for" {
+    for name in ["trace-default", "dither-default", "trace-columns", "dither-columns"] {
+        for reduced in [false, true] {
+            let app = nabz.App { w: 1240.0, h: 820.0 }
+            stage(mut app, name)
+            app.reduced = reduced
+            assert !app.advance(0.016)
+            next_reading(mut app)
+            // The first frame is where the clocks start counting.
+            assert app.advance(0.016)
+            let taken: f32 = 0.0
+            while app.advance(0.02) { taken += 0.02; assert taken < 0.4 }
+            assert taken <= 0.31
+            assert !app.advance(0.02) && !app.advance(10.0)
+            assert !app.motion.data.running() && !app.motion.rows.running() && !app.motion.panel.running()
+            assert app.motion.gone.is_empty() && app.shown_cpu == app.cpu && app.slide(3.0) == 0.0
+            for i in 0..app.snap.loads.len() { assert app.load_now(i) == app.snap.loads[i] }
+        }
+    }
+}
+
+/// Where the row of `pid` is seen while rows are on the way.
+priv fn seen_row(scene: ui.Scene<nabz.Msg>, pid: u32) -> Option<ui.Rect> {
+    let id = root("left").child("listrow").child("list").child("window").child("glide").index(pid.to_u64())
+    let .Some(r) = scene.rect_of(id) else { return .None }
+    .Some(ui.Rect.new(r.x, r.y + r.h - 24.0, r.w, 24.0))
+}
+
+test "a click on a gliding row picks the row that is seen there" {
+    let app = nabz.App { w: 1240.0, h: 820.0 }
+    stage(mut app, "trace-default")
+    let sh = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<nabz.Msg>(2048, 1240.0, 820.0)
+    send(mut scene, mut sh, mut app, .Tick { now_ns: 16_666_667 })
+    app.act(.SortBy(.Memory))
+    assert app.motion.rows.running()
+    let _ = app.advance(0.016)
+    let _ = app.advance(0.06)
+    scene.invalidate()
+    let _ = scene.step_with(app, mut sh, ui.OutlineText {}, nabz.draw)
+    let list = drawn(scene, root("left").child("listrow"))
+    // A row on the way, well inside the list: those are drawn on top.
+    let tried = false
+    for i in 0..app.rows.len() {
+        let pid = app.rows[i].pid
+        if app.motion.was.lookup(pid) == .Some(i) { continue }
+        let .Some(r) = seen_row(scene, pid) else { continue }
+        if r.y < list.y || r.y + r.h > list.y + list.h { continue }
+        // Not where it is going: still on its way.
+        if std.f32.abs(r.y - (list.y + i.to_f32() * 24.0)) < 12.0 { continue }
+        send(mut scene, mut sh, mut app, .Down { x: 400.0, y: r.y + 12.0 })
+        send(mut scene, mut sh, mut app, .Up { x: 400.0, y: r.y + 12.0 })
+        assert app.picked == .Some(pid)
+        tried = true
+        break
+    }
+    assert tried
+}
+
+test "the pointer over the list lands the rows and holds them, and so does an open question" {
+    let app = nabz.App { w: 1240.0, h: 820.0 }
+    stage(mut app, "trace-default")
+    let sh = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<nabz.Msg>(2048, 1240.0, 820.0)
+    send(mut scene, mut sh, mut app, .Tick { now_ns: 16_666_667 })
+    app.act(.SortBy(.Memory))
+    let _ = app.advance(0.016)
+    assert app.motion.rows.running()
+    let list = drawn(scene, root("left").child("listrow"))
+    let y = list.y + 2.5 * 24.0
+    send(mut scene, mut sh, mut app, .Move { x: 400.0, y })
+    assert app.held && !app.motion.rows.running() && app.motion.gone.is_empty()
+    let third = app.rows[2].pid
+    next_reading(mut app)
+    assert !app.motion.rows.running() && app.rows[2].pid == third
+    send(mut scene, mut sh, mut app, .Tick { now_ns: 33_333_334 })
+    send(mut scene, mut sh, mut app, .Down { x: 400.0, y })
+    send(mut scene, mut sh, mut app, .Up { x: 400.0, y })
+    assert app.picked == .Some(third)
+    // A question in a row, the pointer gone.
+    let open = nabz.App { w: 1240.0, h: 820.0 }
+    stage(mut open, "trace-asking")
+    assert open.asking()
+    open.act(.SortBy(.Memory))
+    assert !open.motion.rows.running()
+}
+
+priv fn redraw(mut scene: ui.Scene<nabz.Msg>, mut sh: ui.Window, app: nabz.App) {
+    scene.invalidate()
+    let _ = scene.step_with(app, mut sh, ui.OutlineText {}, nabz.draw)
+}
+
+priv fn row_control(pid: u64, name: str) -> ui.Id {
+    root("left").child("listrow").child("list").child("window").child("glide").index(pid).index(pid).child("acts").child(name)
+}
+
+test "Trace and Dither end in the row: Cancel covers where × was, and force is offered there too" {
+    for name in ["trace-default", "dither-default"] {
+        let app = nabz.App { w: 1240.0, h: 820.0 }
+        stage(mut app, name)
+        app.act(.Toggle(BROWSER))
+        app.settle()
+        app.picked = .Some(700)
+        let sh = ui.Window.headless(.Dark)
+        let scene = ui.Scene.open<nabz.Msg>(2048, 1240.0, 820.0)
+        send(mut scene, mut sh, mut app, .Tick { now_ns: 16_666_667 })
+        let cross = place(scene, row_control(700, "end"))
+        assert cross.w >= 32.0 && cross.h >= 24.0
+        click(mut scene, mut sh, mut app, cross.x + cross.w * 0.5, cross.y + cross.h * 0.5)
+        assert app.ending.stage == .Ask && app.ending.in_row
+        let no = place(scene, row_control(700, "no"))
+        let yes = place(scene, row_control(700, "yes"))
+        assert within(cross, no) && apart(no, yes)
+        assert no.h >= 24.0 && yes.h >= 24.0 && yes.w >= 32.0
+        // A second click where × was takes the question back.
+        click(mut scene, mut sh, mut app, cross.x + cross.w * 0.5, cross.y + cross.h * 0.5)
+        assert app.ending.stage == .Idle && app.order.is_none()
+        app.act(.EndRow(700))
+        redraw(mut scene, mut sh, app)
+        press(mut scene, mut sh, mut app, row_control(700, "yes"))
+        let .Some(polite) = app.order else { assert false; return }
+        assert polite.pid == 700 && !polite.force
+        app.sent(0)
+        app.watch(true, nabz.PATIENCE + 1.0)
+        assert app.ending.stage == .Stuck && app.ending.in_row
+        app.ending.counted = true
+        app.ending.helpers = [(701, 1), (702, 1)]
+        app.grow_row()
+        assert app.motion.grow.running()
+        app.settle()
+        redraw(mut scene, mut sh, app)
+        assert app.row_extra() == 24.0
+        let more = place(scene, row_control(700, "force"))
+        let keep = place(scene, row_control(700, "no"))
+        assert within(cross, keep) && apart(keep, more)
+        press(mut scene, mut sh, mut app, row_control(700, "force"))
+        let .Some(forced) = app.order else { assert false; return }
+        assert forced.pid == 700 && forced.force && !app.ending.with_helpers
+    }
+}
+
+test "Liquid offers force in the panel, and so do the others once the row has left the list" {
+    for name in ["default", "trace-default"] {
+        let app = nabz.App { w: 1240.0, h: 820.0 }
+        stage(mut app, name)
+        if app.plain() { app.act(.Toggle(BROWSER)); app.settle() }
+        app.act(.EndRow(700))
+        app.act(.EndNow(false))
+        app.sent(0)
+        if app.plain() { app.act(.Search("nothing is called this")) }
+        app.watch(true, nabz.PATIENCE + 1.0)
+        assert app.ending.stage == .Stuck && !app.ending.in_row && app.picked == .Some(700)
+        assert app.row_extra() == 0.0
+    }
+}

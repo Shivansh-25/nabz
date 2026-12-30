@@ -38,10 +38,11 @@ and PID never move, new columns slot in beside them; P pauses, since Space press
 
 ## Safety
 
-- No root, no helper tool, no kernel extension. Nothing is sent anywhere, except the version check, which is
-  off by default: one plain request a day to GitHub's public list of releases, with nothing about the user. The only thing changed on the
-  Mac is the login item, and only when Open at login is clicked. Choices are kept in the app's own
-  preferences (`local.nabz.monitor`).
+- No root, no helper tool, no kernel extension. Nothing is sent anywhere, except the update check, on by
+  default: one plain request a day to GitHub's public list of releases, with nothing about the user. A download is
+  installed only with the owner's signature, and only in a quiet moment. Off asks nothing. Apart from that the only
+  thing changed on the Mac is the login item, and only when Open at login is clicked. Choices are kept in the app's
+  own preferences (`local.nabz.monitor`).
 - Everything reads, except `native/end.m`. It is tested on processes it starts itself.
 - The × is in the row, and so is the answer: the first version kept it in the panel and it was not
   found. Cancel lands where × was, so a double click ends nothing. Rows hold still meanwhile.
@@ -59,7 +60,7 @@ and PID never move, new columns slot in beside them; P pauses, since Space press
 
 - Project names come from what the kernel says. Nabz never opens the folder, or macOS would ask for access to Documents.
 - Nothing can be ended while looking at the past: the PID may belong to something else by now.
-- Clear the desk only asks, as Cmd+Q does. Nothing is ticked at first. Finder and Nabz are never listed.
+- Open apps only asks, as Cmd+Q does: one app for each click, no ticks, never by force. Finder and Nabz are never listed.
 
 ## Time
 
@@ -74,6 +75,8 @@ and PID never move, new columns slot in beside them; P pauses, since Space press
 
 From Leech: near-black, bone text, a serif for the big numbers, red liquid in glass.
 Red means load, writing or sending, or a warning. Cores are vessels, fastest kind first, in a fixed order.
+Trace and Dither keep the palette and the layout and change how the figures are drawn. In all three the mark
+beside the name stands still.
 CPU in the list is a thin line under the number, so the number stays readable.
 
 ## Settings and keys
@@ -102,8 +105,9 @@ CPU in the list is a thin line under the number, so the number stays readable.
   It is built when opened, and its figures stand still while it is open.
 - In the menu the memory level is the window's parts, not a second bar. Cached is the quiet one, since
   the figure above leaves it out. No alarm colours: swap turns bold only while there is pressure.
-- The menu bar has figures and one small vial, no icon. The vial is memory pressure, since memory in use alone
-  does not say whether the Mac is short of it. It sits after the memory figure, and its tooltip says it in words.
+- The menu bar has figures and one round dot, no icon. The dot is memory pressure as macOS judges it, since memory
+  in use alone does not say whether the Mac is short of it. It sits after the figures, can be turned off, and is
+  said in words in the menu, the tooltip and VoiceOver.
 - The menu bar item is never hidden or removed: macOS keeps four windows each time.
 - The menu bar and the window have separate paces. Readings follow the menu bar while Nabz rests;
   the window redraws on its own, slower beat, since a redraw is what costs memory.

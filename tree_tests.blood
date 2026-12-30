@@ -345,7 +345,7 @@ test "the menu bar names the busiest apps, helpers included" {
     assert std.text.starts_with(t, "50%  3.0 GB\n")
     a.act(.Bar(.Memory))
     assert std.text.starts_with(a.menu_text(false), "3.0 GB\n") && std.text.starts_with(a.menu_text(true), "Paused\n")
-    a.act(.Bar(.Vial))
+    a.act(.Bar(.Dot))
     assert std.text.starts_with(a.menu_text(true), "\nCPU")
 }
 

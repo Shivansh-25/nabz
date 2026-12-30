@@ -13,10 +13,11 @@
 static NSWindow *shown;       // Nabz's one window
 static CAMetalLayer *canvas;  // what it draws into
 static CGSize full;           // the canvas size to go back to
-static BOOL closed, opening;
+static BOOL closed, opening, looking; // looking: the menu is open
 static uint32_t chosen;       // pid picked in the menu
 static NSStatusItem *item;
 static NSString *last_text;
+static uint32_t last_dot = 1;
 static BOOL quits;            // what closing means
 static BOOL (*close_as_ui)(id, SEL, NSWindow *);
 
@@ -47,95 +48,51 @@ static void fill_menu(void);
 @interface NabzMenu : NSObject <NSMenuDelegate>
 @end
 @implementation NabzMenu
-- (void)open:(NSMenuItem *)sender { chosen = (uint32_t)sender.tag; if (chosen != NABZ_NEWS) open_again(); } // news opens in the browser
+- (void)open:(NSMenuItem *)sender { chosen = (uint32_t)sender.tag; if (chosen != NABZ_RESTART) open_again(); } // a restart wants no window
+- (void)menuWillOpen:(NSMenu *)menu { (void)menu; looking = YES; }
+- (void)menuDidClose:(NSMenu *)menu { (void)menu; looking = NO; }
 // Built when somebody looks, so the icons cost nothing until then.
 - (void)menuNeedsUpdate:(NSMenu *)menu { (void)menu; fill_menu(); }
 @end
 static NabzMenu *target;
 
-// ---- the vial ------------------------------------------------------------------------------------
+// ---- the pressure dot -------------------------------------------------------------------------------
 //
-// A small glass on an 18 x 18 canvas, filled to the memory pressure. In the menu bar's own colour, red once
-// memory is short.
-
-static const double LIQUID_FLOOR = 2, LIQUID_ROOM = 12; // where the liquid starts inside the glass, and how high it can rise
-
-// Height of the liquid in half points, the finest a screen shows. A change below that is not worth a redraw.
-static int liquid_steps(double level) {
-    if (!(level > 0.005)) return 0; // also when unknown
-    return (int)lround(MAX(MIN(level, 1) * LIQUID_ROOM, 1) * 2);
-}
-
-// By the percent the tooltip says. Once red it stays so down to 60, or it would flicker around 65.
-static BOOL liquid_red(uint32_t pressure, double level, BOOL was) {
-    return pressure == 2 || pressure == 4 || lround(level * 100) >= (was ? 60 : 65);
-}
+// A round dot for memory pressure exactly as macOS reports it: green, orange or red. Grey until it is known.
 
 static NSColor *rgb(uint32_t c, double alpha) {
     return [NSColor colorWithSRGBRed:(c >> 16) / 255.0 green:(c >> 8 & 255) / 255.0 blue:(c & 255) / 255.0 alpha:alpha];
 }
 
-// The line the glass is drawn along, 1 pt wide. Its middle is on half points, so it is sharp at 1x too.
-static NSBezierPath *glass(void) {
-    NSBezierPath *p = [NSBezierPath bezierPath]; // 10 x 15: straight sides and a round bottom; the lip is drawn apart
-    [p moveToPoint:NSMakePoint(5.5, 15.5)];
-    [p appendBezierPathWithArcFromPoint:NSMakePoint(5.5, 1.5) toPoint:NSMakePoint(9, 1.5) radius:3.5];
-    [p appendBezierPathWithArcFromPoint:NSMakePoint(12.5, 1.5) toPoint:NSMakePoint(12.5, 15.5) radius:3.5];
-    [p lineToPoint:NSMakePoint(12.5, 15.5)];
-    p.lineWidth = 1;
-    return p;
-}
-
-static void draw_vial(int steps, NSColor *ink, NSColor *liquid) {
-    NSBezierPath *shape = glass();
-    if (steps) {
-        // The surface falls on a whole pixel.
-        double scale = fabs(CGContextConvertSizeToDeviceSpace(NSGraphicsContext.currentContext.CGContext, CGSizeMake(0, 1)).height);
-        double top = round((LIQUID_FLOOR + steps / 2.0) * scale) / scale;
-        [NSGraphicsContext saveGraphicsState];
-        [shape addClip];
-        [liquid set];
-        NSRectFillUsingOperation(NSMakeRect(0, 0, 18, top), NSCompositingOperationSourceOver);
-        [NSGraphicsContext restoreGraphicsState];
-    }
-    [ink set];
-    [shape stroke];
-    [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(4, 15, 10, 1) xRadius:0.5 yRadius:0.5] fill];
-}
-
-// With nothing red it is a template, which macOS tints like its own. Red cannot be, so the glass then takes
-// the colour of the menu bar it is drawn on, asked for at every drawing.
-static NSImage *vial_of(int steps, BOOL red) {
-    NSImage *image = [NSImage imageWithSize:NSMakeSize(18, 18) flipped:NO drawingHandler:^BOOL(NSRect r) {
+static NSImage *dot_of(uint32_t pressure) {
+    NSImage *image = [NSImage imageWithSize:NSMakeSize(12, 18) flipped:NO drawingHandler:^BOOL(NSRect r) {
         (void)r;
-        BOOL dark = [[NSAppearance.currentDrawingAppearance bestMatchFromAppearancesWithNames:@[ NSAppearanceNameAqua, NSAppearanceNameDarkAqua ]] isEqualToString:NSAppearanceNameDarkAqua];
-        NSColor *ink = !red ? NSColor.blackColor : [NSColor colorWithWhite:dark ? 1 : 0 alpha:dark ? 0.9 : 0.85];
-        draw_vial(steps, ink, red ? rgb(dark ? 0xff3b4e : 0xd8152d, 1) : ink);
+        // macOS's own colours, which follow the menu bar they are drawn on.
+        NSColor *colour = pressure == 4 ? NSColor.systemRedColor : pressure == 2 ? NSColor.systemOrangeColor : pressure == 1 ? NSColor.systemGreenColor : NSColor.tertiaryLabelColor;
+        [colour set];
+        [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(2, 5, 8, 8)] fill];
         return YES;
     }];
-    image.template = !red;
     image.cacheMode = NSImageCacheNever; // the same image is drawn on light and on dark menu bars
     return image;
 }
 
-// The picture is only made anew when it would look different.
-static void show_pressure(uint32_t pressure, double level) {
-    static int last_picture = -1;
-    static NSString *last_words;
-    static BOOL red;
-    if (!(level >= 0)) level = 0;
-    int steps = liquid_steps(level);
-    red = liquid_red(pressure, level, red);
-    int picture = steps << 1 | red;
-    NSString *words = pressure == 4 ? @"Memory pressure is critical" : pressure == 2 ? @"Memory pressure is high" : pressure == 1 ? @"Memory pressure is normal" : @"Memory pressure is not known yet";
-    if (level > 0) words = [words stringByAppendingFormat:@", %ld%%", lround(MIN(level, 1) * 100)];
-    if (picture == last_picture && [words isEqualToString:last_words]) return;
-    if (picture != last_picture) item.button.image = vial_of(steps, red);
-    last_picture = picture;
-    last_words = words;
-    // Said in words too, for anyone who cannot tell the colours apart or see the level.
+static NSString *pressure_words(uint32_t pressure) {
+    return pressure == 4 ? @"Memory pressure is critical" : pressure == 2 ? @"Memory pressure is high" : pressure == 1 ? @"Memory pressure is normal" : @"Memory pressure is not known yet";
+}
+
+// The picture is only made anew when the pressure or the choice changes. Said in words too, for anyone who cannot tell
+// the colours apart, and also with the dot turned off.
+static void show_pressure(uint32_t pressure, BOOL dot) {
+    static uint32_t last = UINT32_MAX;
+    uint32_t key = pressure * 2 + (dot ? 1 : 0);
+    if (key == last) return;
+    last = key;
+    NSString *words = pressure_words(pressure);
+    item.button.image = dot ? dot_of(pressure) : nil;
     item.button.image.accessibilityDescription = words;
     item.button.toolTip = [@"Nabz. " stringByAppendingString:words];
+    item.button.accessibilityHelp = words;
 }
 
 // The hidden layer holds on to the frame it last showed, so it is shown a single dot instead. Twice,
@@ -208,20 +165,22 @@ void nabz_keep_window(void) {
         // Stays for good: macOS keeps four windows each time an item is hidden or removed.
         item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
         item.button.imagePosition = NSImageOnly;
-        show_pressure(0, 0);
+        show_pressure(0, YES);
         item.menu = [NSMenu new];
         item.menu.delegate = target;
         // Quit still goes through ui's own path. Only closing is answered here.
         close_as_ui = (BOOL (*)(id, SEL, NSWindow *))class_replaceMethod(object_getClass(window.delegate), @selector(windowShouldClose:), (IMP)should_close, "B@:@");
         if (NSApp.delegate) class_replaceMethod(object_getClass(NSApp.delegate), @selector(applicationShouldHandleReopen:hasVisibleWindows:), (IMP)should_reopen, "B@:@B");
-        if (nabz_opened_at_login()) hide();
+        // After an update that happened with the window closed, it stays closed.
+        if (nabz_opened_at_login() || nabz_update_relaunch() == NABZ_RELAUNCH_CLOSED) hide();
         return;
     }
 }
 
 uint32_t nabz_window_state(void) {
     if (!NSThread.isMainThread || !NSApp) return NABZ_ACTIVE;
-    return (NSApp.isActive ? NABZ_ACTIVE : 0) | (closed ? NABZ_CLOSED : 0) | (opening ? NABZ_OPENING : 0);
+    return (NSApp.isActive ? NABZ_ACTIVE : 0) | (closed ? NABZ_CLOSED : 0) | (opening ? NABZ_OPENING : 0) | (looking ? NABZ_MENU_OPEN : 0)
+        | (NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion ? NABZ_REDUCE_MOTION : 0);
 }
 
 void nabz_quit_on_close(uint32_t on) { quits = on != 0; }
@@ -242,6 +201,18 @@ uint32_t nabz_untouched_s(void) {
 }
 
 void nabz_relax(void) { malloc_zone_pressure_relief(NULL, 0); }
+
+uint32_t nabz_version(uint8_t *out, size_t cap) {
+    @autoreleasepool {
+        id version = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
+        if (![version isKindOfClass:NSString.class]) return 0;
+        const char *s = [version UTF8String];
+        size_t n = strlen(s);
+        if (!n || n >= cap) return 0;
+        memcpy(out, s, n);
+        return (uint32_t)n;
+    }
+}
 
 enum { MENU_W = 270, FIGURE_X = 216, NAME_W = 146, STATUS_W = 238 };
 
@@ -327,7 +298,7 @@ static NSString *const PART[4] = { @"App", @"Wired", @"Compressed", @"Cached" };
     }
     // Swap stays after pressure has passed, so it only stands out while there is pressure.
     NSString *swap = self.parts[9];
-    BOOL matters = self.note.length && ![swap isEqualToString:@"0 KB"] && ![swap isEqualToString:@"–"];
+    BOOL matters = self.note.length && ![self.note isEqualToString:@"Pressure is normal"] && ![swap isEqualToString:@"0 KB"] && ![swap isEqualToString:@"–"];
     NSDictionary *plain = @{ NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:11 weight:matters ? NSFontWeightSemibold : NSFontWeightRegular],
         NSForegroundColorAttributeName: matters ? NSColor.labelColor : NSColor.secondaryLabelColor };
     [@"Swapped to disk" drawAtPoint:NSMakePoint(left, y + 50) withAttributes:soft];
@@ -413,13 +384,15 @@ static void fill_menu(void) {
         NSArray<NSString *> *lines = [last_text componentsSeparatedByString:@"\n"];
         [item.menu removeAllItems];
         NabzVital *last = nil;
-        // Status lines go below both vitals, and Clear the desk with the other things one can do.
+        // Status lines go below both vitals, Open apps with the other things one can do, and an update above Quit.
         NSMutableArray<NSArray<NSString *> *> *told = [NSMutableArray new];
-        NSArray<NSString *> *desk = nil;
+        NSArray<NSString *> *apps = nil, *update = nil;
         for (NSUInteger i = 1; i < lines.count; i++) {
             NSArray<NSString *> *parts = [lines[i] componentsSeparatedByString:@"\t"];
             if (parts.count == 5 && [parts[0] isEqualToString:@"status"]) {
-                if ((uint32_t)parts[1].longLongValue == NABZ_DESK) desk = parts;
+                uint32_t tag = (uint32_t)parts[1].longLongValue;
+                if (tag == NABZ_APPS) apps = parts;
+                else if (tag == NABZ_UPDATE || tag == NABZ_RESTART) update = parts;
                 else [told addObject:parts];
             } else if (parts.count == 4) { // name, figure, level in thousandths, note
                 separate();
@@ -450,24 +423,29 @@ static void fill_menu(void) {
         if (told.count) separate();
         for (NSArray<NSString *> *parts in told) add_status(parts);
         separate();
-        if (desk) add_status(desk);
+        if (apps) add_status(apps);
         add(@"Open Nabz", @selector(open:), 0);
         add(@"Settings…", @selector(open:), NABZ_SETTINGS);
+        if (update) {
+            separate();
+            add_status(update);
+        }
         separate();
         add(@"Quit Nabz", @selector(terminate:), 0).target = NSApp;
     }
 }
 
-void nabz_menu(const uint8_t *text, size_t len, uint32_t pressure, float level) {
+void nabz_menu(const uint8_t *text, size_t len, uint32_t pressure, uint32_t dot) {
     if (!item) return;
     @autoreleasepool {
-        show_pressure(pressure, level);
+        show_pressure(pressure, dot != 0);
         NSString *all = [[NSString alloc] initWithBytes:text length:len encoding:NSUTF8StringEncoding];
-        if (!all || [all isEqualToString:last_text]) return;
+        if (!all || ([all isEqualToString:last_text] && dot == last_dot)) return;
         last_text = all;
+        last_dot = dot;
         NSString *figures = [all componentsSeparatedByString:@"\n"][0];
-        item.button.imagePosition = figures.length ? NSImageTrailing : NSImageOnly;
-        item.button.attributedTitle = [[NSAttributedString alloc] initWithString:(figures.length ? [figures stringByAppendingString:@" "] : @"")
+        item.button.imagePosition = !dot ? NSNoImage : figures.length ? NSImageTrailing : NSImageOnly;
+        item.button.attributedTitle = [[NSAttributedString alloc] initWithString:(figures.length && dot ? [figures stringByAppendingString:@" "] : figures)
             attributes:@{ NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightRegular] }];
     }
 }

@@ -1,0 +1,217 @@
+/// The panel of Trace and Dither: the tiles, the battery, the graph, the disk and network bars and
+/// what memory is made of.
+namespace nabz
+
+/// Height of the time axis under a graph.
+priv const AXIS_H: f32 = 16.0
+/// Readings the small graph of a tile shows.
+priv const TILE_BARS: u64 = 31
+/// What comes in: read from the disk, or down from the network.
+pub const IN_GREY: u32 = 0xa79c98
+
+priv fn plain_well(mut v: ui.View<Msg>, t: Theme) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(ink(t.well, 1.0)), radius: t.r_graph, border_w: 1.0, border: .Some(ink(t.rule, 1.0)), clip_children: true })
+}
+
+/// The gridlines: heavier in the middle than at the quarters, and none along the edges.
+priv fn gridlines(mut v: ui.View<Msg>, w: f32, ph: f32, well: u32) {
+    for k in [0.25f32, 0.5, 0.75] { fill(mut v, 1.0, std.f32.round(ph * k), w - 2.0, 1.0, over(well, BONE, if k == 0.5 { 0.09 } else { 0.05 })) }
+    for k in [0.25f32, 0.5, 0.75] { fill(mut v, std.f32.round(w * k), 1.0, 1.0, ph - 1.0, over(well, BONE, 0.05)) }
+}
+
+/// Seconds from the left edge of a graph to now, by how far apart the readings on it are.
+priv fn App.graph_seconds(a: App) -> f32 {
+    let n = std.num.min(a.cpu_past.len(), a.tape.len())
+    let each: f32 = if a.pace == 0 { 1.0 } else if a.pace == 1 { 2.0 } else { 5.0 }
+    if n >= 2 {
+        let first = a.tape.at_s(a.tape.len() - n)
+        let last = a.tape.at_s(a.tape.len() - 1)
+        if last > first { each = (last - first).to_f32() / (n - 1).to_f32() }
+    }
+    each * a.span().to_f32()
+}
+
+priv fn ago_label(seconds: f32) -> str {
+    if seconds < 90.0 { return "−${fixed(seconds.to_f64(), 0)} s" }
+    let tenths = std.f32.round(seconds / 6.0)
+    let whole_minutes = (tenths / 10.0 - std.f32.floor(tenths / 10.0)) < 0.05
+    "−${fixed((tenths / 10.0).to_f64(), if whole_minutes { 0 } else { 1 })} min"
+}
+
+/// The time axis, under its own rule.
+priv fn axis(a: App, mut v: ui.View<Msg>, w: f32, h: f32, t: Theme) {
+    let ph = h - AXIS_H
+    fill(mut v, 0.0, ph, w, 1.0, ink(t.rule, 1.0))
+    let all = a.graph_seconds()
+    put_ink(mut v, ago_label(all), 6.0, h - 4.0, 70.0, 9.5, ui.FACE_MEDIUM, ink(BONE, 0.42))
+    put_ink(mut v, ago_label(all * 0.5), w * 0.5 - 35.0, h - 4.0, 70.0, 9.5, ui.FACE_MEDIUM, ink(BONE, 0.42), .Center)
+    put_ink(mut v, "Now", w - 66.0, h - 4.0, 60.0, 9.5, ui.FACE_MEDIUM, ink(BONE, 0.42), .Right)
+}
+
+/// A value named on the graph, on a patch that keeps it readable over the line.
+priv fn mark_value(mut v: ui.View<Msg>, words: str, base: f32, t: Theme) {
+    let wide = v.measure_text(words, ui.Font.sized(9.5, ui.FACE_MEDIUM)) + 6.0
+    fill(mut v, 3.0, base - 9.0, wide, 12.0, ink(t.well, 0.85))
+    put_ink(mut v, words, 6.0, base, wide + 8.0, 9.5, ui.FACE_MEDIUM, ink(BONE, 0.55))
+}
+
+/// A history as a line with a scale, gridlines and times. `power` is drawn in bone.
+pub fn plain_trace(a: App, mut v: ui.View<Msg>, key: str, past: [f32], w: f32, h: f32, power: bool, label: str, top: str, half: str) {
+    let t = a.theme()
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(h), style: plain_well(mut v, t) }) { mut v =>
+        v.describe_label("$label. Drag, or press H and L, to go back")
+        let ph = h - AXIS_H
+        gridlines(mut v, w, ph, t.well)
+        let n = past.len
+        let span = a.span()
+        let step = w / span.to_f32()
+        // The newest reading in the middle of the last place, where dragging looks for it.
+        let right = middle(0, span, w)
+        let ys: Vec<f32> = Vec.with_capacity(n)
+        for x in past { ys.push(std.num.clamp(x, 0.0, 1.0)) }
+        if n >= 2 && a.motion.slide && a.motion.data.running() { ys[n - 1] = ys[n - 2] + (ys[n - 1] - ys[n - 2]) * a.glided() }
+        history(mut v, ys.view_of(), 0.0, 1.0, right, ph - 1.0, step, a.slide(step), if power { LINE_BONE } else { LINE_RED }, a.settings.look == .Dither)
+        axis(a, mut v, w, h, t)
+        mark_value(mut v, if top != "" { top.clone() } else { "100%" }, 12.0, t)
+        mark_value(mut v, if half != "" { half.clone() } else { "50%" }, std.f32.round(ph * 0.5) - 3.0, t)
+        if n > 0 && !a.rewound {
+            let y = ys[n - 1]
+            fill(mut v, right - 1.5, line_y(y, 1.0, ph - 1.0) - 1.5, 3.0, 3.0, if !power && y >= 0.75 { ink(BRIGHT, 1.0) } else { ink(BONE, 1.0) })
+        }
+        timeline(a, mut v, w, ph)
+        if a.rewound && a.back() is .Some(b) && b < n {
+            fill(mut v, middle(b, span, w) - 2.0, line_y(ys[n - 1 - b], 1.0, ph - 1.0) - 2.0, 4.0, 4.0, ink(BONE, 1.0))
+        }
+    }
+}
+
+/// Two directions around one line as square bars: `up` rises in red, `down` hangs in bone.
+priv fn bars(a: App, mut v: ui.View<Msg>, up: [f32], down: [f32], top: f64, x: f32, y: f32, w: f32, h: f32, places: u64, base: u32) {
+    let mid = y + std.f32.round(h * 0.5)
+    let half = h * 0.5 - 1.0
+    let step = w / places.to_f32()
+    let bar = if step >= 2.0 { step - 1.0 } else { step }
+    let shift = a.slide(step)
+    let n = up.len
+    fill(mut v, x, mid, w, 1.0, over(base, BONE, 0.2))
+    for i in 0..n {
+        let at = x + w - (n - i).to_f32() * step + shift
+        if at + bar <= x { continue }
+        // The newest grows in as the others move up.
+        let grown: f32 = if i + 1 == n && shift > 0.0 { a.glided() } else { 1.0 }
+        let left = std.num.max(at, x)
+        let wide = std.num.min(at + bar, x + w) - left
+        // The root keeps a trickle visible next to a burst; the scale label names the top.
+        let rise = std.f32.sqrt(std.num.clamp((up[i].to_f64() / top).to_f32(), 0.0, 1.0)) * half * grown
+        let hang = std.f32.sqrt(std.num.clamp((down[i].to_f64() / top).to_f32(), 0.0, 1.0)) * half * grown
+        if wide <= 0.0 { continue }
+        if rise >= 0.75 { fill(mut v, left, mid - rise, wide, rise, ink(RED, 1.0)) }
+        if hang >= 0.75 { fill(mut v, left, mid + 1.0, wide, hang, ink(IN_GREY, 1.0)) }
+    }
+}
+
+/// The large graph of Disk and Network.
+pub fn plain_flows(a: App, mut v: ui.View<Msg>, up: [f32], down: [f32], top: f64, w: f32, h: f32, scale_words: str, label: str) {
+    let t = a.theme()
+    v.stack("graph", ui.Box { w: .Fixed(w), h: .Fixed(h), style: plain_well(mut v, t) }) { mut v =>
+        v.describe_label(label.clone())
+        let ph = h - AXIS_H
+        bars(a, mut v, up, down, top, 0.0, 1.0, w, ph - 2.0, a.span(), t.well)
+        axis(a, mut v, w, h, t)
+        mark_value(mut v, scale_words, 12.0, t)
+        timeline(a, mut v, w, ph)
+    }
+}
+
+priv fn tile_face(mut v: ui.View<Msg>, on: bool, t: Theme) -> ui.StyleId {
+    v.style(ui.Style {
+        radius: t.r_tile, border_w: 1.0, border: .Some(ink(if on { OUTLINE } else { t.rule }, 1.0)), clip_children: true
+        bg: .Some(ink(t.solid, 1.0)), hover_bg: .Some(ink(t.lifted, 1.0))
+    })
+}
+
+/// One of the four vitals.
+pub fn plain_tile(a: App, mut v: ui.View<Msg>, l: Lens, w: f32, h: f32) {
+    let t = a.theme()
+    let compact = h < 66.0
+    let name = match l { .Cpu => "CPU", .Memory => "Memory", .Disk => "Disk", .Network => "Network", .Battery => "Battery" }
+    let flow = a.snap.flow
+    v.stack(name, ui.Box { w: .Fixed(w), h: .Fixed(h), style: tile_face(mut v, a.lens == l, t) }) { mut v =>
+        v.on_click(.Look(l))
+        if l == .Cpu || l == .Memory {
+            let cpu = l == .Cpu
+            let first = if cpu { whole(a.shown_cpu) } else { size_text(a.shown_mem.to_u64()) }
+            let second = if cpu { "${a.snap.loads.len()} cores" } else { pressure_words(a) }
+            v.describe_label("$name $first, $second")
+            let level = std.num.clamp(if cpu { a.shown_cpu } else { a.shown_press }, 0.0, 1.0)
+            let alarm = !cpu && (a.snap.system.pressure == 2 || a.snap.system.pressure == 4)
+            if cpu && a.settings.look == .Dither {
+                let tall: f32 = if compact { 10.0 } else { 23.0 }
+                let _ = v.paint_rect(dots_mark(ui.Rect.new(1.0, h - 3.0 - tall, w - 2.0, tall), DOTS_GLOW, level))
+            }
+            fill(mut v, 1.0, h - 3.0, w - 2.0, 2.0, over(t.solid, BONE, 0.1))
+            fill(mut v, 1.0, h - 3.0, level * (w - 2.0), 2.0, if cpu { ink(if level >= 0.6 { RED } else { WINE }, 1.0) } else if alarm { ink(RED, 1.0) } else { over(t.solid, BONE, 0.5) })
+            put_ink(mut v, name, 11.0, 19.0, w - 22.0, 12.0, ui.FACE_SEMIBOLD, ink(BONE, 0.85))
+            if compact { put_ink(mut v, first, 0.0, 20.0, w - 11.0, 17.0, t.title, ink(BONE, 1.0), .Right) }
+            else { put_ink(mut v, first, 11.0, 44.0, w - 14.0, 21.0, t.title, ink(BONE, 1.0)) }
+            put_ink(mut v, second, 11.0, if compact { 40.0 } else { 62.0 }, w - 14.0, 11.0, if alarm { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, ink(BONE, if alarm { 1.0 } else { 0.62 }))
+        } else {
+            let k = if l == .Disk { READ } else { DOWN }
+            let (first, second) = if l == .Disk { ("Read", "Write") } else { ("Down", "Up") }
+            v.describe_label("$name, $first ${rate_text(flow[k])} per second, $second ${rate_text(flow[k + 1])} per second")
+            put_ink(mut v, name, 11.0, 19.0, w - 22.0, 12.0, ui.FACE_SEMIBOLD, ink(BONE, 0.85))
+            for i in 0..2u64 {
+                let base: f32 = 37.0 + (if compact { 13.0 } else { 16.0 }) * i.to_f32()
+                put_ink(mut v, if i == 0 { first } else { second }, 11.0, base, w - 22.0, 11.5, ui.FACE_REGULAR, ink(BONE, 0.62))
+                put_ink(mut v, "${rate_text(flow[k + i])}/s", 11.0, base, w - 22.0, 11.5, ui.FACE_SEMIBOLD, ink(BONE, 0.94), .Right)
+            }
+            if !compact {
+                let up = flows(a, k + 1, TILE_BARS)
+                let down = flows(a, k, TILE_BARS)
+                let top = std.num.max(ceiling(up.view_of(), 1.0e5), ceiling(down.view_of(), 1.0e5))
+                let x: f32 = 11.0
+                let wide = w - 22.0
+                bars(a, mut v, up.view_of(), down.view_of(), top, x, h - 19.0, wide, 16.0, TILE_BARS, t.solid)
+                if a.rewound {
+                    let back = if a.back() is .Some(b) { b } else { TILE_BARS }
+                    let at = if back < TILE_BARS { x + wide * ((TILE_BARS - 1 - back).to_f32() + 0.5) / TILE_BARS.to_f32() } else { x }
+                    fill(mut v, at, h - 19.0, x + wide - at, 16.0, ink(t.solid, 0.88))
+                    if back < TILE_BARS { hairline(mut v, at, h - 19.0, 16.0, 0.8) }
+                }
+            }
+        }
+    }
+}
+
+pub fn plain_battery(a: App, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let t = a.theme()
+    let s = a.snap.system
+    let low = s.battery == 1 && s.charge <= 20
+    v.stack("Battery", ui.Box { w: .Fixed(w), h: .Fixed(h), style: tile_face(mut v, a.lens == .Battery, t) }) { mut v =>
+        v.on_click(.Look(.Battery))
+        v.describe_label("Battery ${s.charge}%, ${battery_words(s)}")
+        fill(mut v, 1.0, h - 3.0, w - 2.0, 2.0, over(t.solid, BONE, 0.1))
+        fill(mut v, 1.0, h - 3.0, std.f32.round((w - 2.0) * s.charge.to_f32() / 100.0), 2.0, if low { ink(RED, 1.0) } else { ink(OUTLINE, 1.0) })
+        let base = std.f32.round(h * 0.5) + 2.5
+        put_ink(mut v, "Battery", 11.0, base, 60.0, 12.0, ui.FACE_SEMIBOLD, ink(BONE, 0.85))
+        put_ink(mut v, "${s.charge}%", 57.0, base, 50.0, 12.5, ui.FACE_SEMIBOLD, ink(BONE, 1.0))
+        put_ink(mut v, battery_words(s), 0.0, base, w - 11.0, 12.0, ui.FACE_MEDIUM, ink(BONE, 0.85), .Right)
+    }
+}
+
+/// The colours of App, Wired, Compressed and Cached memory.
+pub fn plain_parts() -> [ui.Color; 4] { [ink(RED, 1.0), ink(0x8a2431, 1.0), ink(BRIGHT, 1.0), ink(0x4a3e40, 1.0)] }
+
+/// What memory is made of, as one flat bar.
+pub fn plain_tube(mut v: ui.View<Msg>, parts: [u64; 4], total: u64, w: f32, t: Theme) {
+    let colors = plain_parts()
+    v.stack("tube", ui.Box { w: .Fixed(w), h: .Fixed(12.0) }) { mut v =>
+        v.describe_label("Memory by kind")
+        fill(mut v, 0.0, 2.0, w, 8.0, ink(t.solid, 1.0))
+        let x: f32 = 0.0
+        for i in 0..parts.len {
+            let part = std.num.min((parts[i].to_f64() / total.to_f64()).to_f32() * w, w - x)
+            if part > 1.5 { fill(mut v, x, 2.0, part - 1.0, 8.0, colors[i]); x += part }
+        }
+    }
+}

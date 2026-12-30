@@ -1,0 +1,306 @@
+/// Open apps: every app with a Dock icon, and asking one at a time to quit. Politely, only on a
+/// click, never again by itself and never by force.
+namespace nabz
+
+/// An app still there this long after being asked says so.
+pub const STILL_AFTER: f32 = 4.0
+/// Quit answers only once its row has lain this long where it is.
+pub const IN_PLACE_S: f64 = 0.3
+/// A closed row stays this long when the pointer is elsewhere, then closes up.
+pub const CLOSED_KEPT_S: f32 = 1.5
+pub const CLOSE_UP_S: f32 = 0.22
+/// Percent of one core from which a row says its CPU, and from which it says it in red.
+pub const SAYS_CPU: f32 = 5.0
+pub const HOT_CPU: f32 = 50.0
+
+@derive(Copy, Eq) pub enum AppSort { Memory, LastUsed }
+@derive(Copy, Eq) pub enum AppState { Normal, Asking, StillOpen, Closed }
+
+/// One app of the list.
+pub struct AppLine {
+    pub pid: u32 = 0
+    pub start_us: u64 = 0
+    pub name: str = ""
+    /// The app with its helpers and what runs under it, other apps left out.
+    pub mem: u64 = 0
+    pub cpu: f32 = 0.0
+    pub awake: bool = false
+    pub unused_s: u32 = 0
+    /// Not in front once since Nabz started watching, so how long it lies unused is not known.
+    pub unseen: bool = false
+    /// Seconds since it was asked to quit, below 0 when it was not.
+    pub asked_s: f32 = -1.0
+    /// Seconds since it was found gone, below 0 while it runs.
+    pub gone_s: f32 = -1.0
+    /// Seconds it has been closing up, below 0 while it stands.
+    pub closing_s: f32 = -1.0
+    /// `App.clock` when it came to lie where it does.
+    pub moved_at: f64 = 0.0
+}
+
+pub struct OpenApps {
+    /// Apps with a Dock icon, as macOS last listed them.
+    priv listed: Vec<DeskApp> = []
+    pub lines: Vec<AppLine> = []
+    /// The pointer is over the list: the order stays and so do closed rows.
+    pub held: bool = false
+    pub scroll: f32 = 0.0
+    /// The panel has just opened and the list has not been read since.
+    priv stale: bool = false
+    /// When Nabz started watching which app is in front: the time of day, and on the clock that
+    /// stands still while the Mac sleeps.
+    pub since_s: u64 = 0
+    pub since_ns: u64 = 0
+}
+
+pub fn AppLine.state(l: AppLine) -> AppState {
+    if l.gone_s >= 0.0 { .Closed } else if l.asked_s < 0.0 { .Normal } else if l.asked_s < STILL_AFTER { .Asking } else { .StillOpen }
+}
+
+/// Apps that run, closed rows left out.
+pub fn App.apps_open(a: App) -> u64 {
+    let n: u64 = 0
+    for l in a.apps.lines { if l.gone_s < 0.0 { n += 1 } }
+    n
+}
+
+/// Somebody is being asked to quit and may still answer.
+pub fn App.quitting(a: App) -> bool {
+    for l in a.apps.lines { if l.gone_s < 0.0 && l.asked_s >= 0.0 && l.asked_s < STILL_AFTER { return true } }
+    false
+}
+
+/// An app has been "Still open" for less than a minute: somebody is probably looking at its question.
+pub fn App.lately_refused(a: App) -> bool {
+    for l in a.apps.lines { if l.gone_s < 0.0 && l.asked_s >= STILL_AFTER && l.asked_s < STILL_AFTER + 60.0 { return true } }
+    false
+}
+
+/// "just now", "12 min ago", "2 h ago", or since when Nabz has seen nothing of it. Never made up.
+pub fn App.used_words(a: App, l: AppLine) -> str {
+    let s = l.unused_s
+    if l.unseen { "unused since ${short_clock(a.apps.since_s, a.live().zone_s)}" }
+    else if s < 60 { "just now" }
+    else if s < 3600 { "${s / 60} min ago" }
+    else { "${s / 3600} h ago" }
+}
+
+/// The list of apps as macOS has it now.
+pub fn App.apps_arrived(mut a: App, apps: [DeskApp]) {
+    a.apps.listed.clear()
+    for i in 0..apps.len { a.apps.listed.push(apps[i]) }
+    // What quit while the panel was shut was never seen open here, so it is not said to close.
+    if a.apps.stale { a.apps.stale = false; a.apps.lines.retain { l => listed(apps, l.pid, l.start_us) } }
+    if a.sheet == .Apps { a.arrange_apps() }
+}
+
+priv fn listed(apps: [DeskApp], pid: u32, start_us: u64) -> bool {
+    for i in 0..apps.len { if apps[i].pid == pid && apps[i].start_us == start_us { return true } }
+    false
+}
+
+/// Joins the apps with the processes: what each holds with everything under it.
+priv fn App.joined(a: App) -> Vec<AppLine> {
+    let now = a.live()
+    let all: std.Set<u32> = std.Set.new()
+    for i in 0..now.procs.len() { let _ = all.insert(now.procs[i].pid) }
+    let none: Vec<Row> = []
+    let rows = build(now.procs.view_of(), .Owner, .Memory, all, "", none.view_of())
+    // Pid of every Dock app, and the line each got.
+    let dock: std.Set<u32> = std.Set.new()
+    for d in a.apps.listed { let _ = dock.insert(d.pid) }
+    let watched: f32 = if a.apps.since_ns == 0 || now.system.at_ns < a.apps.since_ns { 0.0 } else { ((now.system.at_ns - a.apps.since_ns).to_f64() / 1.0e9).to_f32() }
+    // Those never in front all have the longest time there is.
+    let longest: u32 = 0
+    for d in a.apps.listed { longest = std.num.max(longest, d.unused_s) }
+    let lines: Vec<AppLine> = []
+    let line_of: std.Map<u32, u64> = std.Map.new()
+    for d in a.apps.listed {
+        for r in rows {
+            if r.pid != d.pid || now.procs[r.ix.to_u64()].start_us != d.start_us { continue }
+            line_of.insert(d.pid, lines.len())
+            lines.push(AppLine { pid: d.pid, start_us: d.start_us, name: now.procs[r.ix.to_u64()].name.clone(), unused_s: d.unused_s, unseen: d.unused_s == longest && d.unused_s.to_f32() + 2.0 >= watched })
+            break
+        }
+    }
+    // Rows come depth first: each process counts for the nearest Dock app above it.
+    let owners: Vec<u32> = []
+    for r in rows {
+        owners.truncate(r.depth.to_u64())
+        let owner = if dock.contains(r.pid) { r.pid } else if owners.is_empty() { 0 } else { owners[owners.len() - 1] }
+        owners.push(owner)
+        let .Some(at) = line_of.lookup(owner) else { continue }
+        let p: view Proc = now.procs[r.ix.to_u64()]
+        lines[at].mem += p.mem
+        if p.cpu > 0.0 { lines[at].cpu += p.cpu }
+        if p.flags & AWAKE != 0 { lines[at].awake = true }
+    }
+    lines
+}
+
+priv fn App.sort_apps(a: App, mut lines: Vec<AppLine>) {
+    if a.settings.apps_sort == .LastUsed {
+        lines.sort_unstable_by { x, y => let by = y.unused_s.cmp(x.unused_s); if by != .Equal { by } else { let m = y.mem.cmp(x.mem); if m != .Equal { m } else { x.pid.cmp(y.pid) } } }
+    } else {
+        lines.sort_unstable_by { x, y => let by = y.mem.cmp(x.mem); if by != .Equal { by } else { x.pid.cmp(y.pid) } }
+    }
+}
+
+priv fn line_at(lines: Vec<AppLine>, pid: u32, start_us: u64) -> Option<u64> {
+    for i in 0..lines.len() { if lines[i].pid == pid && lines[i].start_us == start_us { return .Some(i) } }
+    .None
+}
+
+/// What `from` knows that a fresh reading does not.
+priv fn carry(mut to: AppLine, from: view AppLine) {
+    to.asked_s = from.asked_s
+    to.moved_at = from.moved_at
+}
+
+priv fn gone_line(from: view AppLine) -> AppLine {
+    AppLine { pid: from.pid, start_us: from.start_us, name: from.name.clone(), mem: from.mem, unused_s: from.unused_s, unseen: from.unseen, gone_s: std.num.max(from.gone_s, 0.0), closing_s: from.closing_s, moved_at: from.moved_at }
+}
+
+/// Puts the list together again. While the pointer is over it the order stands, a closed app keeps
+/// its row and a new one goes to the end.
+pub fn App.arrange_apps(mut a: App) {
+    let fresh = a.joined()
+    let were = std.mem.replace(mut a.apps.lines, [])
+    let out: Vec<AppLine> = []
+    // Rows of apps that are gone, and where each lay.
+    let gone: Vec<(u64, AppLine)> = []
+    let taken: std.Set<u32> = std.Set.new()
+    for i in 0..were.len() {
+        let old: view AppLine = were[i]
+        let found = line_at(fresh, old.pid, old.start_us)
+        let listed = false
+        for d in a.apps.listed { if d.pid == old.pid && d.start_us == old.start_us { listed = true } }
+        // Listed but not in this reading is not gone: it stands as it was.
+        let line = AppLine {}
+        if found is .Some(k) {
+            let _ = taken.insert(old.pid)
+            line = AppLine { pid: fresh[k].pid, start_us: fresh[k].start_us, name: fresh[k].name.clone(), mem: fresh[k].mem, cpu: fresh[k].cpu, awake: fresh[k].awake, unused_s: fresh[k].unused_s, unseen: fresh[k].unseen }
+            carry(mut line, old)
+        } else if listed && old.gone_s < 0.0 {
+            line = AppLine { pid: old.pid, start_us: old.start_us, name: old.name.clone(), mem: old.mem, unused_s: old.unused_s, unseen: old.unseen }
+            carry(mut line, old)
+        } else { line = gone_line(old) }
+        if line.gone_s >= 0.0 && !a.apps.held { gone.push((i, move line)) } else { out.push(move line) }
+    }
+    for k in 0..fresh.len() {
+        if taken.contains(fresh[k].pid) { continue }
+        out.push(AppLine { pid: fresh[k].pid, start_us: fresh[k].start_us, name: fresh[k].name.clone(), mem: fresh[k].mem, cpu: fresh[k].cpu, awake: fresh[k].awake, unused_s: fresh[k].unused_s, unseen: fresh[k].unseen, moved_at: a.clock })
+    }
+    if !a.apps.held {
+        a.sort_apps(mut out)
+        for g in move gone {
+            let (at, line) = g
+            try { out.insert(std.num.min(at, out.len()), move line)? } catch { std.NotFound { .. } => {} }
+        }
+    }
+    // A row that has just moved must not be quit by a click meant for another.
+    for i in 0..out.len() {
+        if i >= were.len() || were[i].pid != out[i].pid || were[i].start_us != out[i].start_us { out[i].moved_at = a.clock }
+    }
+    a.apps.lines = move out
+}
+
+/// Every row lies somewhere new.
+priv fn App.apps_moved(mut a: App) { for i in 0..a.apps.lines.len() { a.apps.lines[i].moved_at = a.clock } }
+
+/// Opening the panel: closed rows from before are forgotten.
+pub fn App.open_apps(mut a: App) {
+    a.apps.lines.retain { l => l.gone_s < 0.0 }
+    a.apps.held = false
+    a.apps.scroll = 0.0
+    a.apps.stale = true
+    a.arrange_apps()
+    a.apps_moved()
+}
+
+pub fn App.sort_apps_by(mut a: App, s: AppSort) {
+    a.settings.apps_sort = s
+    a.apps.held = false
+    a.apps.scroll = 0.0
+    a.arrange_apps()
+    a.apps_moved()
+}
+
+pub fn App.scroll_apps(mut a: App, y: f32) {
+    if y == a.apps.scroll { return }
+    a.apps.scroll = y
+    a.apps_moved()
+}
+
+pub fn App.hold_apps(mut a: App, on: bool) {
+    if a.apps.held == on { return }
+    a.apps.held = on
+    if on { return }
+    // Closed rows close up as the pointer leaves, and the order catches up.
+    for i in 0..a.apps.lines.len() { if a.apps.lines[i].gone_s >= 0.0 && a.apps.lines[i].closing_s < 0.0 { a.apps.lines[i].closing_s = 0.0 } }
+    a.arrange_apps()
+}
+
+/// The line of `pid`, while it is the app macOS still lists under that pid.
+priv fn App.app_line(a: App, pid: u32) -> Option<u64> {
+    for i in 0..a.apps.lines.len() {
+        if a.apps.lines[i].pid != pid || a.apps.lines[i].gone_s >= 0.0 { continue }
+        for d in a.apps.listed { if d.pid == pid && d.start_us == a.apps.lines[i].start_us { return .Some(i) } }
+    }
+    .None
+}
+
+/// A click on Quit. It asks once, as Cmd+Q does. native/end.m checks the start time once more, so
+/// a pid that has passed to another process is left alone.
+pub fn App.ask_quit(mut a: App, pid: u32) {
+    if a.rewound { return }
+    let .Some(i) = a.app_line(pid) else { return }
+    if a.apps.lines[i].state() == .Asking || a.clock - a.apps.lines[i].moved_at < IN_PLACE_S { return }
+    a.apps.lines[i].asked_s = 0.0
+    a.todo.push(.QuitApp { pid, start_us: a.apps.lines[i].start_us })
+}
+
+/// Brings an app that did not close to the front, where its question is.
+pub fn App.ask_show(mut a: App, pid: u32) {
+    let .Some(i) = a.app_line(pid) else { return }
+    a.todo.push(.ShowApp { pid, start_us: a.apps.lines[i].start_us })
+}
+
+/// The app of `pid` is no longer running.
+pub fn App.app_gone(mut a: App, pid: u32, start_us: u64) {
+    let .Some(i) = line_at(a.apps.lines, pid, start_us) else { return }
+    if a.apps.lines[i].gone_s < 0.0 { a.apps.lines[i].gone_s = 0.0 }
+}
+
+/// Moves the list's clocks on by `dt` real seconds. True when something in it looks different.
+pub fn App.apps_tick(mut a: App, dt: f32) -> bool {
+    // A panel that is gone holds nothing.
+    if a.sheet != .Apps { a.apps.held = false }
+    let changed = false
+    let i: u64 = 0
+    while i < a.apps.lines.len() {
+        if a.apps.lines[i].gone_s >= 0.0 {
+            a.apps.lines[i].gone_s += dt
+            if a.apps.lines[i].closing_s < 0.0 && !a.apps.held && a.apps.lines[i].gone_s >= CLOSED_KEPT_S { a.apps.lines[i].closing_s = 0.0 }
+            if a.apps.lines[i].closing_s >= 0.0 {
+                a.apps.lines[i].closing_s += dt
+                changed = true
+                // What lies below is on its way up.
+                for k in i + 1..a.apps.lines.len() { a.apps.lines[k].moved_at = a.clock }
+                if a.apps.lines[i].closing_s >= CLOSE_UP_S || a.reduced { let _ = try { a.apps.lines.remove(i)? } catch { std.NotFound { .. } => AppLine {} }; continue() }
+            }
+        } else if a.apps.lines[i].asked_s >= 0.0 {
+            let was = a.apps.lines[i].state()
+            a.apps.lines[i].asked_s += dt
+            if a.apps.lines[i].state() != was { changed = true }
+        }
+        i += 1
+    }
+    changed
+}
+
+/// Something in the list has a clock running, so the window loop has to keep looking.
+pub fn App.apps_waiting(a: App) -> bool {
+    for l in a.apps.lines { if l.gone_s >= 0.0 || (l.asked_s >= 0.0 && l.asked_s < STILL_AFTER + 60.0) { return true } }
+    false
+}

@@ -98,10 +98,9 @@ priv fn push_apps(mut out: str, lines: Vec<MenuLine>, by: Sort) {
 
 priv fn status(mut out: str, tag: u32, words: str, tip: str) { out.push("\nstatus\t$tag\t$words\t$tip\t") }
 
-/// At most two lines of news about the Mac, then Clear the desk when something qualifies.
+/// At most two lines of news about the Mac, then Open apps, then an update that waits for a word.
 priv fn push_status(a: App, mut out: str) {
     let now = a.live()
-    let left: u32 = 2
     if now.system.battery == 1 {
         let awake = awake_of(now.procs.view_of())
         if !awake.is_empty() {
@@ -112,15 +111,13 @@ priv fn push_status(a: App, mut out: str) {
                 names.push(awake[i].name)
             }
             status(mut out, awake[0].pid, "Kept awake by ${awake[0].name}${if more == 0 { "" } else { " +$more" }}", "$names ${if more == 0 { "keeps" } else { "keep" }} this Mac awake")
-            left -= 1
         }
     }
-    if a.card.woke_us != 0 {
-        status(mut out, TAG_NIGHT, a.night_words(), a.card.title)
-        left -= 1
-    }
-    if left > 0 && a.news != "" { status(mut out, TAG_NEWS, "Nabz ${a.news} is out", "Opens the release page") }
-    if a.desk.waiting { status(mut out, TAG_DESK, "Clear the desk…", "Apps unused for ${UNUSED_S / 60} min or more") }
+    if a.card.woke_us != 0 { status(mut out, TAG_NIGHT, a.night_words(), a.card.title) }
+    status(mut out, TAG_APPS, "Open apps…", "Every open app, with a Quit for each")
+    let u: view Update = a.update
+    if u.state == U_READY { status(mut out, TAG_RESTART, "Restart to update to ${u.version}", "Nabz comes back as it was") }
+    else if (u.state == U_FOUND || a.out_of_reach()) && u.mode == UPDATE_TELL { status(mut out, TAG_UPDATE, "Update to ${u.version}…", "Opens Settings") }
 }
 
 /// The figures, then CPU and memory, each with the three apps that use most of it, then the status
@@ -134,8 +131,9 @@ pub fn App.menu_words(a: App, paused: bool, plan: Menu) -> str {
     let mem = size_text(used_of(s))
     // A blank as wide as a digit, so the menu bar does not shift between 9% and 10%.
     let pad = if load < 0.095 { "\u{2007}" } else { "" }
-    let short = match a.settings.bar { .Vial => "", _ => if paused { "Paused" } else { match a.settings.bar { .Cpu => "$pad$cpu", .Memory => mem.clone(), _ => "$pad$cpu  $mem" } } }
-    let state = match s.pressure { 2 => "Pressure is high", 4 => "Pressure is critical", _ => "" }
+    let short = match a.settings.bar { .Dot => "", _ => if paused { "Paused" } else { match a.settings.bar { .Cpu => "$pad$cpu", .Memory => mem.clone(), _ => "$pad$cpu  $mem" } } }
+    // The dot's colour said in words, so nothing rests on the colour alone.
+    let state = match s.pressure { 1 => "Pressure is normal", 2 => "Pressure is high", 4 => "Pressure is critical", _ => "" }
     let known = s.mem_total > 0
     let total = std.num.max(s.mem_total, 1u64).to_f64()
     let full = used_of(s).to_f64() / total
@@ -151,6 +149,9 @@ pub fn App.menu_words(a: App, paused: bool, plan: Menu) -> str {
     push_status(a, mut out)
     out
 }
+
+/// The pressure dot shows: chosen, or there is nothing else to show.
+pub fn App.shows_dot(a: App) -> bool { a.settings.dot || a.settings.bar == .Dot }
 
 /// The menu as it is when no program is known to come from outside its app.
 pub fn App.menu_text(a: App, paused: bool) -> str { a.menu_words(paused, a.menu_plan()) }

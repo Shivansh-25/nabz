@@ -1,0 +1,151 @@
+namespace nabz
+
+/// A Browser that holds most with its helper, an Editor, and a Chat unused longest.
+priv fn open_machine() -> App {
+    let a = model()
+    let helper = one(11, "Browser Helper", 4.0, 3 << 30, 10, MEASURED | AWAKE)
+    a.take(reading(3600, [one(10, "Browser", 0.0, 1 << 30, 10, MEASURED | APP), move helper, one(20, "Editor", 0.0, 2 << 30, 20, MEASURED | APP), one(30, "Chat", 0.0, 1 << 20, 30, MEASURED | APP)]))
+    a.apps_arrived(dock(30, 7200, 1800, 9000))
+    a.act(.Sheet(.Apps))
+    // As the window does right after opening.
+    a.apps_arrived(dock(30, 7200, 1800, 9000))
+    a
+}
+
+priv fn dock(chat: u32, browser_s: u32, editor_s: u32, chat_s: u32) -> [DeskApp; 3] {
+    [DeskApp { pid: 10, unused_s: browser_s, start_us: 10000 }, DeskApp { pid: 20, unused_s: editor_s, start_us: 20000 }, DeskApp { pid: chat, unused_s: chat_s, start_us: chat.to_u64() * 1000 }]
+}
+
+priv fn order(a: App) -> str {
+    let out = ""
+    for l in a.apps.lines {
+        if out != "" { out.push(" ") }
+        out.push("${l.pid}")
+    }
+    out
+}
+
+priv fn line(a: App, pid: u32) -> u64 {
+    for i in 0..a.apps.lines.len() { if a.apps.lines[i].pid == pid { return i } }
+    assert false
+    0
+}
+
+priv fn quits(a: App) -> u64 {
+    let n: u64 = 0
+    for t in a.todo { if t is .QuitApp { .. } { n += 1 } }
+    n
+}
+
+test "open apps lists every Dock app with its helpers, by memory or by last used" {
+    let a = open_machine()
+    assert order(a) == "10 20 30" && a.apps_open() == 3
+    let browser = line(a, 10)
+    assert a.apps.lines[browser].mem == 4 << 30 && a.apps.lines[browser].awake && a.apps.lines[browser].cpu == 4.0
+    a.act(.AppsSort(.LastUsed))
+    assert order(a) == "30 10 20" && a.settings.apps_sort == .LastUsed
+}
+
+test "how long an app lies unused is never made up" {
+    let a = open_machine()
+    // Never in front since Nabz started watching.
+    assert a.apps.lines[line(a, 30)].unseen && a.used_words(AppLine { unused_s: 9000, unseen: true }) == "unused since 01:00"
+    assert a.used_words(AppLine { unused_s: 7200 }) == "2 h ago"
+    assert a.used_words(AppLine { unused_s: 1800 }) == "30 min ago"
+    assert a.used_words(AppLine { unused_s: 59 }) == "just now"
+    // Watched for longer than anything lies unused: all of it is known.
+    a.apps.since_ns = 1
+    let s = reading(23600, [one(10, "Browser", 0.0, 5, 10, MEASURED | APP)])
+    s.system.at_ns = 20_000_000_000_000
+    a.take(move s)
+    assert !a.apps.lines[line(a, 10)].unseen
+}
+
+test "Quit asks once, and only once its row has lain still" {
+    let a = open_machine()
+    a.clock = IN_PLACE_S - 0.05
+    a.act(.AskQuit(20))
+    assert quits(a) == 0
+    a.clock = IN_PLACE_S
+    a.act(.AskQuit(20))
+    assert quits(a) == 1 && a.apps.lines[line(a, 20)].state() == .Asking && a.quitting()
+    if a.todo[0] is .QuitApp { pid, start_us } { assert pid == 20 && start_us == 20000 } else { assert false }
+    a.act(.AskQuit(20))
+    assert quits(a) == 1
+    // Nobody is asked again by themselves.
+    assert a.apps_tick(STILL_AFTER) && a.apps.lines[line(a, 20)].state() == .StillOpen
+    assert !a.quitting() && a.lately_refused() && quits(a) == 1
+    a.act(.ShowApp(20))
+    assert a.todo.len() == 2 && a.todo[1] is .ShowApp { .. }
+    // Another click asks again.
+    a.act(.AskQuit(20))
+    assert quits(a) == 2
+    let _ = a.apps_tick(STILL_AFTER + 61.0)
+    assert !a.lately_refused() && !a.apps_waiting()
+}
+
+test "nothing is asked of a pid macOS no longer lists, or while looking back" {
+    let a = open_machine()
+    a.clock = 1.0
+    a.act(.AskQuit(99))
+    // The pid belongs to a later process now.
+    a.apps_arrived([DeskApp { pid: 20, unused_s: 0, start_us: 5 }])
+    a.act(.AskQuit(20))
+    a.rewound = true
+    a.act(.AskQuit(10))
+    assert quits(a) == 0
+}
+
+test "the order stands while the pointer is on the list, and a closed row stays till it leaves" {
+    let a = open_machine()
+    a.act(.AppsHold(true))
+    a.app_gone(20, 20000)
+    // Another start time is another process.
+    a.app_gone(10, 1)
+    a.take(reading(3602, [one(10, "Browser", 0.0, 1 << 30, 10, MEASURED | APP), one(30, "Chat", 0.0, 8 << 30, 30, MEASURED | APP), one(40, "Notes", 0.0, 9 << 30, 40, MEASURED | APP)]))
+    a.apps_arrived([DeskApp { pid: 10, unused_s: 7200, start_us: 10000 }, DeskApp { pid: 30, unused_s: 9000, start_us: 30000 }, DeskApp { pid: 40, unused_s: 0, start_us: 40000 }])
+    assert order(a) == "10 20 30 40" && a.apps.lines[1].state() == .Closed && a.apps_open() == 3
+    let _ = a.apps_tick(CLOSED_KEPT_S + 1.0)
+    assert order(a) == "10 20 30 40"
+    a.clock = 5.0
+    a.act(.AppsHold(false))
+    // The order catches up and the closed row keeps its place while it closes.
+    assert a.apps.lines.len() == 4 && a.apps.lines[1].pid == 20 && a.apps.lines[1].closing_s == 0.0
+    let _ = a.apps_tick(CLOSE_UP_S)
+    assert order(a) == "40 30 10"
+    // What has moved under the pointer is not quit by the next click.
+    a.act(.AskQuit(30))
+    assert quits(a) == 0
+    a.clock = 6.0
+    a.act(.AskQuit(30))
+    assert quits(a) == 1
+}
+
+test "a closed row goes by itself after a moment, at once under Reduce Motion" {
+    let a = open_machine()
+    a.app_gone(20, 20000)
+    let _ = a.apps_tick(CLOSED_KEPT_S - 0.1)
+    assert a.apps.lines.len() == 3 && a.apps.lines[1].closing_s < 0.0 && a.apps_waiting()
+    let _ = a.apps_tick(0.11)
+    assert a.apps.lines[1].closing_s >= 0.0
+    let _ = a.apps_tick(CLOSE_UP_S)
+    assert order(a) == "10 30"
+    a.reduced = true
+    a.app_gone(30, 30000)
+    let _ = a.apps_tick(CLOSED_KEPT_S)
+    assert order(a) == "10"
+}
+
+test "a panel that is put away holds nothing, and forgets closed rows" {
+    let a = open_machine()
+    a.act(.AppsHold(true))
+    a.app_gone(20, 20000)
+    a.act(.Sheet(.Apps))
+    assert a.sheet == .None
+    let _ = a.apps_tick(0.1)
+    assert !a.apps.held
+    a.act(.Sheet(.Apps))
+    // The list is read again as the panel opens. What quit meanwhile is just not there.
+    a.apps_arrived([DeskApp { pid: 10, unused_s: 7200, start_us: 10000 }, DeskApp { pid: 30, unused_s: 9000, start_us: 30000 }])
+    assert order(a) == "10 30" && a.apps.lines[0].state() == .Normal && a.apps.lines[1].state() == .Normal
+}

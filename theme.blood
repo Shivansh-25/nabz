@@ -1,0 +1,58 @@
+/// The colours, corners and type of each look. Where the looks differ in shape, their own drawing does.
+namespace nabz
+
+pub const BG: u32 = 0x0b0809
+pub const BONE: u32 = 0xf4eae4
+pub const FRESH: u32 = 0xd8152d
+/// The same red for a word, which has less ink than liquid.
+/// The mark beside the wordmark, and the grey it takes in an empty list.
+pub const MARK: u32 = 0xee2f42
+pub const MARK_MUTED: u32 = 0x6e6462
+pub const FRESH_WORD: u32 = 0xff5a62
+pub const CHOSEN: u32 = 0x513339
+/// The reds of Trace: a busy core, the underline and writing, and the graph's line.
+pub const WINE: u32 = 0xb81d32
+pub const RED: u32 = 0xe11b33
+pub const BRIGHT: u32 = 0xff5a62
+/// An idle core.
+pub const IDLE: u32 = 0x5d5655
+/// An active outline.
+pub const OUTLINE: u32 = 0xc9a9a4
+/// Words that only explain.
+pub const QUIET: u32 = 0x9a8a86
+
+@derive(Copy) pub struct Theme {
+    pub row_h: f32 = 28.0
+    /// A tile, a button, a field and a hovered row.
+    pub solid: u32 = 0x1a1416
+    pub lifted: u32 = 0x2a2123
+    pub rule: u32 = 0x2a2123
+    /// A well a graph or a core is drawn in.
+    pub well: u32 = 0x141011
+    /// Corners of a tab, a word, a row, a button, a tile, the search field and a graph.
+    pub r_tab: f32 = 6.0
+    pub r_word: f32 = 5.0
+    pub r_row: f32 = 6.0
+    pub r_button: f32 = 6.0
+    pub r_tile: f32 = 9.0
+    pub r_field: f32 = 8.0
+    pub r_graph: f32 = 6.0
+    /// The large numbers and titles. The name is always set in New York.
+    pub title: u8 = SERIF
+}
+
+pub fn theme_of(l: Look) -> Theme {
+    match l {
+        .Liquid => Theme {}
+        _ => Theme { row_h: 24.0, solid: 0x181214, lifted: 0x261e20, rule: 0x2b2224, well: 0x120e10, r_tab: 3.0, r_word: 4.0, r_row: 3.0, r_button: 4.0, r_tile: 4.0, r_field: 4.0, r_graph: 3.0, title: ui.FACE_SEMIBOLD }
+    }
+}
+
+/// `rgb` at `alpha` over `base`, as one solid colour. A thin light line blended on the screen comes
+/// out far brighter than the same alpha was drawn to look.
+pub fn over(base: u32, rgb: u32, alpha: f32) -> ui.Color { ui.Color.from_rgb(mix(base, rgb, alpha), 1.0) }
+
+pub fn App.theme(a: App) -> Theme { theme_of(a.settings.look) }
+
+/// Trace and Dither share their layout and their motion.
+pub fn App.plain(a: App) -> bool { a.settings.look != .Liquid }

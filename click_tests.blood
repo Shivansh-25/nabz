@@ -125,27 +125,51 @@ test "Live leaves the past, a drag across the graph goes back, and the pointer o
     assert app.aim.is_none()
 }
 
-test "Clear desk: a row ticks and unticks, Quit asks each ticked app once, Done closes" {
-    let (app, sh, scene) = open("desk")
-    let apps = root("sheet").child("apps")
-    let ticked = app.ticked_count()
-    press(mut scene, mut sh, mut app, apps.index(900))
-    assert app.ticked_count() == ticked - 1
-    press(mut scene, mut sh, mut app, apps.index(900))
-    assert app.ticked_count() == ticked && app.todo.len() == 0
-    press(mut scene, mut sh, mut app, root("sheet").child("quit"))
-    assert app.todo.len() == ticked
-    for i in 0..app.todo.len() { assert app.todo[i] is .QuitApp { .. } }
-    // While they are asked, neither a chosen row nor another can be clicked.
-    for pid in [900u64, BROWSER.to_u64()] {
-        let r = place(scene, apps.index(pid))
-        click(mut scene, mut sh, mut app, r.x + r.w * 0.5, r.y + r.h * 0.5)
-    }
-    assert app.ticked_count() == 0 && app.desk.quitting.len() == ticked && app.todo.len() == ticked
+priv fn app_at(pid: u32) -> ui.Id { root("sheet").child("apps").child("list").child("window").index(pid.to_u64()) }
+priv fn quit_of(pid: u32) -> ui.Id { app_at(pid).child("acts").child("top").child("quit") }
+
+priv fn asked(app: nabz.App) -> u64 {
+    let n: u64 = 0
+    for t in app.todo { if t is .QuitApp { .. } { n += 1 } }
+    n
+}
+
+test "Open apps: Quit asks that app and only that one, a row only shows it, Done closes" {
+    let (app, sh, scene) = open("apps")
+    // Later than the moment the list came up, as a person is.
+    app.clock = 5.0
+    press(mut scene, mut sh, mut app, quit_of(800))
+    assert asked(app) == 1 && app.todo[0] is .QuitApp { pid: 800, .. }
+    // Asked, it has no button to press.
+    assert scene.rect_of(quit_of(800)).is_none() && app.quitting()
+    let r = place(scene, app_at(900))
+    click(mut scene, mut sh, mut app, r.x + 20.0, r.y + r.h * 0.5)
+    assert app.picked == .Some(900) && asked(app) == 1 && app.sheet == .Apps
+    press(mut scene, mut sh, mut app, root("sheet").child("sort").child("s").child("t1"))
+    assert app.settings.apps_sort == .LastUsed
     press(mut scene, mut sh, mut app, root("sheet").child("top").child("done"))
     assert app.sheet == .None
-    press(mut scene, mut sh, mut app, foot("desk"))
-    assert app.sheet == .Desk
+    press(mut scene, mut sh, mut app, foot("apps"))
+    assert app.sheet == .Apps
+}
+
+test "a click that lands as the row arrives does nothing" {
+    let (app, sh, scene) = open("apps")
+    app.clock = 0.1
+    press(mut scene, mut sh, mut app, quit_of(800))
+    assert asked(app) == 0
+}
+
+test "the list holds still while the pointer is on it, and Show brings a refusing app forward" {
+    let (app, sh, scene) = open("apps-states")
+    let r = place(scene, app_at(800))
+    send(mut scene, mut sh, mut app, .Move { x: r.x + 30.0, y: r.y + r.h * 0.5 })
+    assert app.apps.held
+    let before = app.todo.len()
+    press(mut scene, mut sh, mut app, app_at(800).child("acts").child("bottom").child("show"))
+    assert app.todo.len() == before + 1 && app.todo[before] is .ShowApp { pid: 800, .. }
+    send(mut scene, mut sh, mut app, .Move { x: 400.0, y: 500.0 })
+    assert !app.apps.held
 }
 
 test "the overnight card picks what ran, and Dismiss puts it away" {
@@ -161,19 +185,32 @@ test "the overnight card picks what ran, and Dismiss puts it away" {
     assert app.card.woke_us == 0 && scene.rect_of(dismiss).is_none()
 }
 
-test "the news opens its page, and Dismiss takes it away" {
-    let (app, sh, scene) = open("news")
-    press(mut scene, mut sh, mut app, foot("news"))
-    assert app.todo.len() == 1 && app.todo[0] is .OpenNews
-    press(mut scene, mut sh, mut app, foot("dismiss"))
-    assert app.news == "" && app.todo.len() == 2 && app.todo[1] is .DismissNews
+priv fn update_row_at(part: str) -> ui.Id { root("sheet").child("all").child("upd").child(part) }
+
+test "the line under Updates does what its word says" {
+    for (name, part, what) in [("update-found", "act", "install"), ("update-found", "notes", "page"), ("update-idle", "act", "check"), ("update-downloading", "act", "cancel"), ("update-ready", "act", "install"), ("update-move", "act", "page")] {
+        let (app, sh, scene) = open(name)
+        press(mut scene, mut sh, mut app, update_row_at(part))
+        assert app.todo.len() == 1
+        let said = if app.todo[0] is .Update(tell) { match tell { .Install => "install", .Page => "page", .Check => "check", .Cancel => "cancel", _ => "other" } } else { "none" }
+        assert said == what
+    }
+    // While it is checking there is nothing to press.
+    let (app, sh, scene) = open("update-checking")
+    assert scene.rect_of(update_row_at("act")).is_none() && scene.rect_of(update_row_at("idle")).is_some()
 }
 
-test "the news is asked for only once it is chosen" {
-    let (app, sh, scene) = open("settings")
-    assert !app.settings.news
-    press(mut scene, mut sh, mut app, root("sheet").child("news").child("side").child("t").child("t1"))
-    assert app.settings.news
+priv fn notice_at(part: str) -> ui.Id { foot("notice").child(part) }
+
+test "the notice in the footer can be acted on and put away" {
+    let (app, sh, scene) = open("notice-ready")
+    press(mut scene, mut sh, mut app, notice_at("act"))
+    assert app.todo.len() == 1 && app.todo[0] is .Update(_)
+    press(mut scene, mut sh, mut app, notice_at("close"))
+    assert app.notice().is_none() && scene.rect_of(notice_at("close")).is_none()
+    let (first, sh1, scene1) = open("notice-introduce")
+    press(mut scene1, mut sh1, mut first, notice_at("act"))
+    assert first.sheet == .Settings && first.notice().is_none()
 }
 
 test "the links under the details open, show and copy" {
@@ -217,13 +254,13 @@ test "a few readings after launch fill the graph's range, and a drag lands on th
     }
 }
 
-test "the footer says what Mark and Clear the desk are for, only under the pointer" {
+test "the footer says what Mark and Open apps are for, only under the pointer" {
     let (app, sh, scene) = open("default")
     assert scene.rect_of(foot("state")).is_none()
     let mark = root("left").child("tools").child("mark").child("t0")
     // The search field, which says nothing of its own.
     let away = place(scene, mark).y + 10.0
-    for id in [mark, foot("desk")] {
+    for id in [mark, foot("apps")] {
         let r = place(scene, id)
         send(mut scene, mut sh, mut app, .Move { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 })
         assert scene.rect_of(foot("state")).is_some()
@@ -264,7 +301,7 @@ priv fn open_row(app: nabz.App, pid: u32) -> bool {
 test "stirring core 8 near its left and right side is felt there" {
     let (app, sh, scene) = open("default")
     // Only liquid can be stirred.
-    app.liquid = true
+    app.shaders = true
     send(mut scene, mut sh, mut app, .Tick { now_ns: 33_333_334 })
     let core = place(scene, root("left").child("cores").child("rows").index(0).index(7))
     assert core.x > 300.0
@@ -323,16 +360,19 @@ test "dragging the scrollbar to its middle scrolls to the middle" {
 /// Each word as a box of its own measured width, to hold the sheet's boxes to.
 priv fn ruler(a: nabz.App, mut v: ui.View<nabz.Msg>) {
     v.col("ruler", ui.Box { w: .Fixed(600.0), h: .Fixed(900.0), align: .Start }) { mut v =>
-        for s in ["Menu bar", "Menu bar refresh", "Window refresh", "While you use other apps", "Liquid", "Closing the window", "Open at login", "New versions"] {
-            measure(mut v, s, 13.0, ui.FACE_SEMIBOLD)
+        for s in ["Look", "Cores", "Scene", "Menu bar", "Pressure dot", "Menu bar refresh", "Window refresh", "While you use other apps", "Closing the window", "Open at login", "Updates"] {
+            measure(mut v, s, 12.5, ui.FACE_SEMIBOLD)
         }
-        for s in ["Vial: RAM pressure", "Slower when idle", "While you use Nabz", "Rest saves memory and CPU", "Still saves memory and CPU", "Cmd+Q always quits", "Opens in the menu bar", "Allow it in Login Items", "Refused. Move to Applications", "Asks GitHub once a day"] {
-            measure(mut v, s, 11.5, ui.FACE_REGULAR)
+        for s in [
+            "Red liquid in glass", "Clean lines and history", "Ordered dots and glow", "Scopes show recent history", "Trace and Dither only", "Glows with total load", "Dither only", "Figures to show", "Green, orange or red"
+            "Slower when idle", "While you use Nabz", "Rest saves memory and CPU", "Cmd+Q always quits", "Opens in the menu bar", "Allow it in Login Items", "Refused. Move to Applications", "Only when you check", "Checks once a day", "Installs when quiet"
+        ] {
+            measure(mut v, s, 11.0, ui.FACE_REGULAR)
         }
-        for s in ["Both", "CPU", "Mem", "Vial", "2 s", "5 s", "10 s", "30 s", "1 s", "Rest", "Live", "Moves", "Still", "Hides", "Quits", "Off", "On", "Tell me"] {
+        for s in ["Both", "CPU", "Mem", "Dot", "2 s", "5 s", "10 s", "30 s", "1 s", "Rest", "Live", "Liquid", "Trace", "Dither", "Scopes", "Columns", "Pulse", "Horizon", "Hides", "Quits", "Off", "On", "Tell me", "Automatic"] {
             measure(mut v, s, 12.0, ui.FACE_SEMIBOLD)
         }
-        for s in ["The vial is memory pressure", "Slower while nobody touches the Mac", "Straight into the menu bar, no window", "In System Settings, Login Items", "Move Nabz to the Applications folder"] {
+        for s in ["Memory pressure: normal, high or critical", "Slower while nobody touches the Mac", "Straight into the menu bar, no window", "In System Settings, Login Items", "Move Nabz to the Applications folder"] {
             measure(mut v, s, 12.0, ui.FACE_MEDIUM)
         }
     }
@@ -350,34 +390,42 @@ priv fn drawn(scene: ui.Scene<nabz.Msg>, id: ui.Id) -> ui.Rect {
 
 priv fn near(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.5 }
 
-/// One row, the `n`th: its two lines whole and clear of the answers, the answers' words evenly
-/// apart and ending where Done ends, and click areas that touch and never overlap.
-priv fn check_row(scene: ui.Scene<nabz.Msg>, rule: ui.Scene<nabz.Msg>, key: str, n: f32, name: str, note: str, words: [str]) {
-    let first = drawn(scene, root("sheet").child("bar"))
-    let row = drawn(scene, root("sheet").child(key))
-    assert near(row.h, 58.0) && near(row.y, first.y + 58.0 * n)
-    let answers = root("sheet").child(key).child("side").child("t")
-    let left = drawn(scene, answers.child("t0")).x
+priv fn setting(key: str) -> ui.Id { root("sheet").child("all").child(key) }
+
+/// One row, `down` below the first: its two lines whole and clear of the answers, the answers'
+/// words evenly apart and ending where Done ends, and click areas that touch and never overlap.
+/// A row that does not apply has no click areas.
+priv fn check_row(scene: ui.Scene<nabz.Msg>, rule: ui.Scene<nabz.Msg>, key: str, down: f32, h: f32, name: str, note: str, words: [str]) {
+    let first = drawn(scene, setting("look"))
+    let row = drawn(scene, setting(key))
+    assert near(row.h, h) && near(row.y, first.y + down)
+    let side = drawn(scene, setting(key).child("side"))
+    let done = drawn(scene, root("sheet").child("top").child("done"))
     for (part, s) in [("name", name.clone()), ("note", note.clone())] {
-        let r = drawn(scene, root("sheet").child(key).child("what").child(part))
+        let r = drawn(scene, setting(key).child("what").child(part))
         assert near(r.w, drawn(rule, ui.key("ruler").child(s)).w) && r.h < 20.0
-        assert r.x + r.w + 16.0 <= left
+        // Never under the answers.
+        assert r.x + r.w + 4.0 <= side.x + 10.0
     }
-    let end = left
-    for i in 0..words.len() {
+    if words.len == 0 {
+        assert scene.rect_of(setting(key).child("side").child("t").child("t0")).is_none()
+        return
+    }
+    let answers = setting(key).child("side").child("t")
+    let end = drawn(scene, answers.child("t0")).x
+    for i in 0..words.len {
         let b = place(scene, answers.child("t$i"))
         assert b.h >= 24.0 && near(b.x, end)
         // Ten points either side of the word, so words are twenty apart and the line under one is its width.
         assert near(b.w, drawn(rule, ui.key("ruler").child(words[i])).w + 20.0)
         end = b.x + b.w
     }
-    let done = drawn(scene, root("sheet").child("top").child("done"))
     assert near(end - 10.0, done.x + done.w)
 }
 
 /// The pointer on a row puts the whole sentence in the footer, uncut.
 priv fn says(mut scene: ui.Scene<nabz.Msg>, mut sh: ui.Window, mut app: nabz.App, rule: ui.Scene<nabz.Msg>, key: str, full: str) needs { ui.WindowHost } {
-    let r = drawn(scene, root("sheet").child(key).child("what").child("name"))
+    let r = drawn(scene, setting(key).child("what").child("name"))
     show(mut scene, mut sh, mut app, .Move { x: r.x + 2.0, y: r.y + r.h * 0.5 })
     show(mut scene, mut sh, mut app, .Tick { now_ns: 50_000_001 })
     assert near(drawn(scene, root("left").child("foot").child("state")).w, drawn(rule, ui.key("ruler").child(full)).w)
@@ -391,9 +439,12 @@ priv fn chosen(a: nabz.App, key: str) -> u64 {
         "barpace" => s.bar_pace
         "pace" => a.pace
         "rest" => if s.stay_live { 1 } else { 0 }
-        "still" => if s.still { 1 } else { 0 }
+        "look" => s.look.index()
+        "cores" => s.cores.index()
+        "scene" => s.scene.index()
         "close" => if s.quit_on_close { 1 } else { 0 }
-        "news" => if s.news { 1 } else { 0 }
+        "dot" => if a.shows_dot() { 0 } else { 1 }
+        "updates" => a.update.mode.to_u64()
         _ => match a.set_login { .Some(on) => if on { 1 } else { 0 }, .None => 9 }
     }
 }
@@ -409,7 +460,7 @@ priv fn pick_each(mut scene: ui.Scene<nabz.Msg>, mut sh: ui.Window, mut app: nab
     for i in 0..count {
         for side in [0.0f32, 1.0] {
             for (to, at) in [((i + 1) % count, 0.5f32), (i, side)] {
-                let b = drawn(scene, root("sheet").child(key).child("side").child("t").child("t$to"))
+                let b = drawn(scene, setting(key).child("side").child("t").child("t$to"))
                 let x = b.x + 1.0 + (b.w - 2.0) * at
                 let y = b.y + 1.0 + (b.h - 2.0) * at
                 app.set_login = .None
@@ -439,27 +490,43 @@ test "every setting keeps its words clear of its answers, which end at one edge,
                 app.login = login
                 show(mut scene, mut sh, mut app, .Tick { now_ns: 16_666_667 })
                 show(mut scene, mut sh, mut app, .Tick { now_ns: 33_333_334 })
-                check_row(scene, rule, "bar", 0.0, "Menu bar", "Vial: RAM pressure", ["Both", "CPU", "Mem", "Vial"])
-                check_row(scene, rule, "barpace", 1.0, "Menu bar refresh", "Slower when idle", ["2 s", "5 s", "10 s", "30 s"])
-                check_row(scene, rule, "pace", 2.0, "Window refresh", "While you use Nabz", ["1 s", "2 s", "5 s"])
-                check_row(scene, rule, "rest", 3.0, "While you use other apps", "Rest saves memory and CPU", ["Rest", "Live"])
-                check_row(scene, rule, "still", 4.0, "Liquid", "Still saves memory and CPU", ["Moves", "Still"])
-                check_row(scene, rule, "close", 5.0, "Closing the window", "Cmd+Q always quits", ["Hides", "Quits"])
-                check_row(scene, rule, "login", 6.0, "Open at login", said, ["Off", "On"])
-                check_row(scene, rule, "news", 7.0, "New versions", "Asks GitHub once a day", ["Off", "Tell me"])
-                // The two notes under the rows are inside the window.
-                let edge = drawn(scene, root("sheet").child("top").child("done"))
+                check_row(scene, rule, "look", 0.0, 40.0, "Look", "Red liquid in glass", ["Liquid", "Trace", "Dither"])
+                // Liquid has neither cores to choose nor a scene: both stay where they are.
+                check_row(scene, rule, "cores", 40.0, 40.0, "Cores", "Trace and Dither only", [])
+                check_row(scene, rule, "scene", 80.0, 40.0, "Scene", "Dither only", [])
+                check_row(scene, rule, "bar", 132.0, 40.0, "Menu bar", "Figures to show", ["Both", "CPU", "Mem", "Dot"])
+                check_row(scene, rule, "dot", 172.0, 40.0, "Pressure dot", "Green, orange or red", ["On", "Off"])
+                check_row(scene, rule, "barpace", 212.0, 40.0, "Menu bar refresh", "Slower when idle", ["2 s", "5 s", "10 s", "30 s"])
+                check_row(scene, rule, "pace", 252.0, 40.0, "Window refresh", "While you use Nabz", ["1 s", "2 s", "5 s"])
+                check_row(scene, rule, "rest", 292.0, 40.0, "While you use other apps", "Rest saves memory and CPU", ["Rest", "Live"])
+                check_row(scene, rule, "close", 344.0, 40.0, "Closing the window", "Cmd+Q always quits", ["Hides", "Quits"])
+                check_row(scene, rule, "login", 384.0, 40.0, "Open at login", said, ["Off", "On"])
+                check_row(scene, rule, "updates", 424.0, 36.0, "Updates", "Installs when quiet", ["Off", "Tell me", "Automatic"])
+                // All of it is inside the smallest window, with nothing to scroll.
+                let done = drawn(scene, root("sheet").child("top").child("done"))
+                let line = drawn(scene, setting("upd"))
+                assert near(line.h, 24.0) && near(line.y, drawn(scene, setting("look")).y + 460.0)
+                let act = place(scene, setting("upd").child("act"))
+                assert near(act.x + act.w, done.x + done.w)
                 for note in ["private", "kept"] {
-                    let r = drawn(scene, root("sheet").child(note))
-                    assert r.x + r.w <= edge.x + edge.w + 0.5 && r.y + r.h <= h - 12.0
+                    let r = drawn(scene, setting(note))
+                    assert r.x + r.w <= done.x + done.w + 0.5 && r.y + r.h <= h - 12.0
                 }
-                says(mut scene, mut sh, mut app, rule, "bar", "The vial is memory pressure")
+                says(mut scene, mut sh, mut app, rule, "dot", "Memory pressure: normal, high or critical")
                 says(mut scene, mut sh, mut app, rule, "barpace", "Slower while nobody touches the Mac")
                 says(mut scene, mut sh, mut app, rule, "login", full.clone())
             }
-            for (key, count) in [("bar", 4u64), ("barpace", 4), ("pace", 3), ("rest", 2), ("still", 2), ("close", 2), ("login", 2), ("news", 2)] {
+            // "Dot" alone leaves the pressure dot no choice, so the dot is picked first.
+            for (key, count) in [("dot", 2u64), ("bar", 4), ("barpace", 4), ("pace", 3), ("rest", 2), ("close", 2), ("login", 2), ("updates", 3)] {
                 pick_each(mut scene, mut sh, mut app, key, count)
             }
+            assert app.settings.bar == .Dot && scene.rect_of(setting("dot").child("side").child("t").child("t1")).is_none()
+            // Looks change no row's place, and only then can cores and scene be picked.
+            let at = drawn(scene, setting("bar"))
+            pick_each(mut scene, mut sh, mut app, "look", 3)
+            assert app.settings.look == .Dither && near(drawn(scene, setting("bar")).y, at.y)
+            pick_each(mut scene, mut sh, mut app, "cores", 2)
+            pick_each(mut scene, mut sh, mut app, "scene", 2)
         }
     }
 }

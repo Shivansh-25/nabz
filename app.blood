@@ -34,6 +34,8 @@ pub fn rest_pace(chosen: u64, away: u64) -> u64 { std.num.max(chosen, if away < 
     /// Stirs the liquid of core `ix` at `x`, 0 to 1 across it.
     Stir { ix: u64, x: f32 }
     Sheet(Sheet), Choose(Choice, bool), Login(bool), Bar(Bar), BarPace(u64)
+    /// The look, how cores are drawn in the two without liquid, and Dither's scene.
+    Wear(Look), Cells(CoreStyle), Scenery(Scenery)
     /// A character for the Vim keys, and a jump by a part of the visible list.
     Vim(u32), Page(f32)
     /// Leaves the search field and keeps what it found.
@@ -51,9 +53,11 @@ pub fn rest_pace(chosen: u64, away: u64) -> u64 { std.num.max(chosen, if away < 
     Mark
     /// The picked process: copy, show its program in Finder, open its port.
     Copy(What), ShowFile, Open
-    /// Ticks an app of Clear the desk, or asks the ticked ones to close.
-    DeskTick(u32), DeskQuit
-    DismissNight, OpenNews, DismissNews
+    /// Open apps: the sort, asking one to quit, bringing it forward, and the pointer and scroll there.
+    AppsSort(AppSort), AskQuit(u32), ShowApp(u32), AppsHold(bool), AppsScroll(f32)
+    DismissNight
+    /// A notice in the footer, and what the Updates row and its line ask for.
+    Notice(NoticeAct), UpdateMode(u32), Update(UpdateAct)
 }
 
 /// The list is one of these at a time.
@@ -70,8 +74,9 @@ pub enum Do {
     OpenPort(u32)
     /// Ask an app to close, politely.
     QuitApp { pid: u32, start_us: u64 }
-    OpenNews
-    DismissNews
+    /// Bring an app to the front, where its question is.
+    ShowApp { pid: u32, start_us: u64 }
+    Update(Tell)
 }
 
 /// The liquid in one core's vessel. Same fields as the shader's channels.
@@ -160,7 +165,11 @@ pub struct App {
     pub paused: bool = false
     /// Seconds between readings while nobody uses Nabz. 0 while somebody does.
     pub resting: u64 = 0
-    pub liquid: bool = false
+    /// The Metal shaders compiled. Without them every mark has a flat stand-in.
+    pub shaders: bool = false
+    /// The system asks for less motion.
+    pub reduced: bool = false
+    pub motion: Motion = Motion {}
     pub settings: Settings = Settings {}
     pub sheet: Sheet = .None
     /// 0 off, 1 on, 2 macOS wants it allowed first, 3 not possible.
@@ -190,13 +199,19 @@ pub struct App {
     pub marked: bool = false
     pub mark: Mark = Mark {}
     pub since: Since = Since {}
-    pub desk: Desk = Desk {}
+    pub apps: OpenApps = OpenApps {}
+    /// Seconds on a clock that only goes forward. The window loop sets it.
+    pub clock: f64 = 0.0
     pub night: Night = Night {}
     pub card: Card = Card {}
     /// The wake whose card was dismissed.
     pub night_seen: u64 = 0
-    /// A newer version, "0.3", or nothing.
-    pub news: str = ""
+    /// The updater as it last said, and this copy's version, empty for a bare binary.
+    pub update: Update = Update {}
+    pub version: str = ""
+    /// A version ready to install that was told to stop saying so, until Nabz starts again.
+    pub hidden_version: str = ""
+    pub note_kept: Note = Note {}
     /// Who keeps the Mac awake at the moment shown.
     pub awake: Vec<Awake> = []
     pub shake: Shake = Shake {}
@@ -283,7 +298,10 @@ pub fn App.show_figures(mut a: App, still: bool) {
 /// A new reading arrived. While looking back it only goes into the tape and the graphs.
 pub fn App.take(mut a: App, move s: Snapshot) {
     count_wakes(mut s)
-    if a.desk.since_s == 0 { a.desk.since_s = s.at_s }
+    if a.apps.since_s == 0 { a.apps.since_s = s.at_s; a.apps.since_ns = s.system.at_ns }
+    // Before the tape takes the new reading, so that the peaks kept do not know it yet.
+    let were = a.rows_were()
+    if !a.rewound { a.hold_figures() }
     a.tape.push(s)
     let kept = a.tape.len()
     a.live_press = press_of(s.system)
@@ -298,6 +316,7 @@ pub fn App.take(mut a: App, move s: Snapshot) {
     a.ready = true
     if a.marked { a.since = a.mark.since(a.snap) }
     a.fill_card()
+    if a.sheet == .Apps { a.arrange_apps() }
     // The view looked at does not move.
     if a.rewound { a.find_ended(); return }
     if a.asking() && a.find(a.ending.pid).is_none() { a.ending = Ending {} }
@@ -305,6 +324,15 @@ pub fn App.take(mut a: App, move s: Snapshot) {
     if a.picked is .Some(pid) { if a.find(pid).is_none() { a.picked = .None } }
     a.start_tremble()
     a.arrange()
+    a.glide_figures(true)
+    a.glide_rows(move were, ROWS_S, FADE_S)
+}
+
+/// Arranges the list after something the person did, and glides the rows to their new places.
+pub fn App.rearrange(mut a: App, over: f32 = ROWS_S) {
+    let were = a.rows_were()
+    a.arrange()
+    a.glide_rows(move were, over, if over == ROWS_S { FADE_S } else { over })
 }
 
 priv fn push_past(mut past: Vec<f32>, x: f32, kept: u64) {
@@ -322,7 +350,8 @@ pub fn App.keep_pick(mut a: App) {
 /// Rebuilds the list. While the pointer rests on it, surviving rows keep their order.
 pub fn App.arrange(mut a: App) {
     let none: Vec<Row> = []
-    let still = a.held || (a.ending.in_row && a.asking())
+    // Trace and Dither keep the whole ending in its row, which stays put until it is over.
+    let still = a.held || (a.ending.in_row && (a.asking() || a.plain()))
     let grown: Vec<Growth> = []
     if a.marked { grown = a.mark.all(a.snap.procs.view_of()) }
     a.rows = build(a.snap.procs.view_of(), a.shape, a.sort, a.open, a.query, if still { a.rows.view_of() } else { none.view_of() }, grown.view_of(), a.compares())
@@ -333,18 +362,31 @@ pub fn App.act(mut a: App, msg: Msg) {
     // Half a chord does not survive doing something else.
     match msg { .Look(_) | .Pick(_) | .Sheet(_) | .Step(_) | .Seek(_) | .Back(_) | .Live | .Mark | .Search(_) => a.pending = 0, _ => {} }
     match msg {
-        .Shape(s) => { a.shape = s; a.scroll = 0.0; a.rows.clear(); a.arrange() }
-        .Look(l) => { a.sheet = .None; a.aim = .None; if l != .Battery || a.live().system.battery != 0 { a.look(l) } }
-        .SortBy(s) => { a.sort = s; a.sorts[a.lens.index()] = s; a.scroll = 0.0; a.rows.clear(); a.arrange() }
+        .Shape(s) => { let were = a.rows_were(); a.shape = s; a.scroll = 0.0; a.rows.clear(); a.arrange(); a.glide_rows(move were, ROWS_S, FADE_S) }
+        .Look(l) => {
+            a.sheet = .None
+            a.aim = .None
+            if l != .Battery || a.live().system.battery != 0 {
+                if l != a.lens { a.fade_panel() }
+                let were = a.rows_were()
+                a.look(l)
+                a.glide_rows(move were, ROWS_S, FADE_S)
+            }
+        }
+        .SortBy(s) => { let were = a.rows_were(); a.sort = s; a.sorts[a.lens.index()] = s; a.scroll = 0.0; a.rows.clear(); a.arrange(); a.glide_rows(move were, ROWS_S, FADE_S) }
         .Search(q) => { a.query = q.clone(); a.scroll = 0.0; a.rows.clear(); a.arrange() }
         .Sheet(s) => {
             // The graph under the pointer may go away with no word from it.
             a.aim = .None
             a.sheet = if a.sheet == s { .None } else { s }
-            // Clear the desk is about now.
-            if a.sheet == .Desk { a.go_live(); a.open_desk() }
+            a.fade_panel()
+            // Open apps is about now.
+            if a.sheet == .Apps { a.go_live(); a.open_apps() }
         }
         .Choose(c, on) => a.choose(c, on)
+        .Wear(l) => if l != a.settings.look { a.wear(l) }
+        .Cells(c) => a.settings.cores = c
+        .Scenery(sc) => a.settings.scene = sc
         .Bar(b) => a.settings.bar = b
         .BarPace(i) => a.settings.bar_pace = std.num.min(i, BAR_PACES.len - 1)
         .Login(on) => a.set_login = .Some(on)
@@ -354,14 +396,15 @@ pub fn App.act(mut a: App, msg: Msg) {
         .SearchEsc => { if a.questioned() { a.ending = Ending {} } else { a.focus = .List; a.pending = 0 } }
         .ClearSearch => a.escape()
         .Toggle(pid) => {
-            if a.open.contains(pid) { let _ = a.open.remove(pid) } else { let _ = a.open.insert(pid) }
-            a.arrange()
+            let opens = !a.open.contains(pid)
+            if opens { let _ = a.open.insert(pid) } else { let _ = a.open.remove(pid) }
+            a.rearrange(if opens { OPEN_S } else { CLOSE_S })
         }
         .OpenAll(on) => {
             a.open.clear()
             if on { for p in a.snap.procs { let _ = a.open.insert(p.pid) } }
             let above = a.top_of_picked()
-            a.arrange()
+            a.rearrange(if on { OPEN_S } else { CLOSE_S })
             // A picked helper that is folded away hands over to the row it went into.
             if above is .Some(pid) { if a.place().is_none() { a.pick(pid) }; a.show_picked() }
         }
@@ -385,7 +428,7 @@ pub fn App.act(mut a: App, msg: Msg) {
             }
         }
         .Step(by) => { a.step(by); a.show_picked() }
-        .Scroll(y) => a.scroll = y
+        .Scroll(y) => { a.scroll = y; a.land_rows() }
         // Shows a process in the tree: opens everything above it.
         .Reveal(pid) => {
             a.query = ""
@@ -400,8 +443,8 @@ pub fn App.act(mut a: App, msg: Msg) {
         .Pause => {
             if a.pending == 'y' { a.pending = 0; a.copy_picked(.Pid) } else if a.rewound { a.go_live() } else { a.paused = !a.paused }
         }
-        .Hold(on) => { if a.held != on { a.held = on; if !on { a.arrange() } } }
-        .Stir { ix, x } => if !a.settings.still && ix < a.vessels.len() { a.vessels[ix].contact = std.num.clamp(x, 0.0, 1.0); a.vessels[ix].stir = std.num.max(a.vessels[ix].stir, 0.8) }
+        .Hold(on) => { if a.held != on { a.held = on; if on { a.land_rows() } else { a.rearrange() } } }
+        .Stir { ix, x } => if !a.plain() && !a.reduced && ix < a.vessels.len() { a.vessels[ix].contact = std.num.clamp(x, 0.0, 1.0); a.vessels[ix].stir = std.num.max(a.vessels[ix].stir, 0.8) }
         .Seek(x) => { a.dragged = true; a.seek(x) }
         .Aim(back) => a.aim = back
         .Back(by) => a.step_back(by)
@@ -410,11 +453,15 @@ pub fn App.act(mut a: App, msg: Msg) {
         .Copy(what) => a.copy_picked(what)
         .ShowFile => a.show_file()
         .Open => a.open_picked()
-        .DeskTick(pid) => a.tick(pid)
-        .DeskQuit => a.quit_ticked()
+        .AppsSort(s) => a.sort_apps_by(s)
+        .AskQuit(pid) => a.ask_quit(pid)
+        .ShowApp(pid) => a.ask_show(pid)
+        .AppsHold(on) => a.hold_apps(on)
+        .AppsScroll(y) => a.scroll_apps(y)
         .DismissNight => { a.night_seen = a.night.woke_us; a.fill_card() }
-        .OpenNews => a.todo.push(.OpenNews)
-        .DismissNews => { a.todo.push(.DismissNews); a.news = ""; a.menu_stale = true }
+        .Notice(n) => a.notice_act(n)
+        .UpdateMode(m) => a.set_updates(m)
+        .Update(u) => a.update_act(u)
     }
 }
 
@@ -570,7 +617,19 @@ fn App.ask(mut a: App, pid: u32, in_row: bool) {
     let .Some(i) = a.find(pid) else { return }
     if a.rewound || a.snap.procs[i].can_end != 0 { return }
     a.ending = Ending { stage: .Ask, pid, start_us: a.snap.procs[i].start_us, name: a.snap.procs[i].name.clone(), in_row }
+    a.land_rows()
 }
+
+fn App.has_row(a: App, pid: u32) -> bool {
+    for r in a.rows { if r.pid == pid { return true } }
+    false
+}
+
+/// The row that offers force opens downward to hold its second line.
+pub fn App.grow_row(mut a: App) { if a.plain() && !a.reduced { a.motion.grow = Clock.start(OPEN_S) } }
+
+/// Trace and Dither fade the panel in when it shows something else.
+fn App.fade_panel(mut a: App) { if a.plain() { a.motion.panel = Clock.start(if a.reduced { CALM_S } else { PANEL_S }) } }
 
 fn App.pick(mut a: App, pid: u32) {
     if a.picked != .Some(pid) && a.asking() { a.ending = Ending {} }
@@ -598,9 +657,9 @@ pub fn App.watch(mut a: App, alive: bool, dt: f32) {
         // No force is offered over a view of the past.
         if alive && a.rewound { a.say("${a.ending.name} is still open"); a.ending = Ending {}; return }
         a.ending.stage = .Stuck
-        // Forcing needs more words than a row holds, so the panel takes over.
-        if alive && a.ending.in_row { a.ending.in_row = false; a.pick(a.ending.pid) }
     }
+    // Trace and Dither offer force in the row. Liquid, and a row that has left the list, in the panel.
+    if alive && a.ending.stage == .Stuck && a.ending.in_row && (!a.plain() || !a.has_row(a.ending.pid)) { a.ending.in_row = false; a.pick(a.ending.pid) }
     if alive { return }
     let name = a.ending.name.clone()
     a.gone_us = a.ending.start_us
@@ -649,9 +708,19 @@ pub fn watts_text(w: f32) -> str {
 
 /// Moves everything on by `dt` seconds. False when nothing moves, so the app stops drawing.
 pub fn App.advance(mut a: App, dt: f32) -> bool {
+    if a.plain() { return a.move_plain(dt) }
     let moving = false
     for i in 0..a.vessels.len() {
         let v = a.vessels[i]
+        if a.reduced {
+            // No slosh: the level eases to where it is going.
+            v.level += (v.goal - v.level) * (1.0 - std.f32.exp(-dt * 10.0))
+            v.speed = 0.0
+            v.stir = 0.0
+            if (v.goal - v.level).abs() < 0.004 { v.level = v.goal } else { moving = true }
+            a.vessels[i] = v
+            continue()
+        }
         // Two half steps keep the spring stable after a dropped frame.
         for _ in 0..2u64 {
             v.speed += ((v.goal - v.level) * 60.0 - v.speed * 13.0) * dt * 0.5
@@ -679,6 +748,10 @@ pub fn App.settle(mut a: App) {
     a.shown_mem = a.used().to_f64()
     a.shown_press = a.press
     a.shake = Shake {}
+    a.motion.data = Clock {}
+    a.motion.panel = Clock {}
+    a.motion.grow = Clock {}
+    a.land_rows()
 }
 
 pub fn fixed(v: f64, places: u64) -> str {

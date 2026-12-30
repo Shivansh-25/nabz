@@ -1,0 +1,240 @@
+/// The Metal shaders of Trace and Dither: a stretch of a history line with what hangs under it, a
+/// field of ordered dots, and Dither's scene. The dots are fixed to the window and line up with the
+/// screen's pixels, so what changes moves through them.
+namespace nabz
+
+pub const LINE: u32 = 5
+pub const DOTS: u32 = 6
+pub const SCENE: u32 = 7
+
+/// What a history line shows: a core, coloured by how busy it is; memory or all cores; or power.
+pub const LINE_CORE: u32 = 0
+pub const LINE_RED: u32 = 1
+pub const LINE_BONE: u32 = 2
+/// Segments one quad of `LINE` draws at most.
+pub const LINE_SEGMENTS: u64 = 4
+
+/// What a field of dots shows.
+pub const DOTS_RED: u32 = 0
+pub const DOTS_GREY: u32 = 1
+/// The glow above a tile's level line.
+pub const DOTS_GLOW: u32 = 2
+/// Behind the name of the picked row.
+pub const DOTS_MAUVE: u32 = 3
+
+pub fn register_marks(host: u64) -> bool needs { Skin } {
+    Skin.register(host, LINE, MARKS, "line_fs") == LINE && Skin.register(host, DOTS, MARKS, "dots_fs") == DOTS
+        && Skin.register(host, SCENE, MARKS, "scene_fs") == SCENE
+}
+
+/// Up to `LINE_SEGMENTS` equal steps of a line, filling `at` from left to right. `v` is the reading
+/// before the first, the ends of the segments, the reading after the last in `v[6]`, and in `v[7]` the
+/// load that colours a core. `dots` hangs ordered dots under it in place of a faint fill.
+pub fn line_mark(at: ui.Rect, v: [f32; 8], segments: u64, kind: u32, dots: bool) -> ui.PaintRect {
+    // The colour's strength says which of these it is.
+    let code = kind.to_u64() + 3 * (if dots { 1u64 } else { 0 }) + 6 * (segments - 1)
+    ui.PaintRect {
+        at, material: LINE, radius: v[6], border_w: 1.0 + v[7]
+        fill: ui.Color { r: v[0], g: v[1], b: v[2], a: 1.0 }
+        border_color: ui.Color { r: v[3], g: v[4], b: v[5], a: (code + 1).to_f32() / 32.0 }
+    }
+}
+
+/// `a` and `b` mean what the kind says: the light at the top and how much it changes a point further
+/// down; or how much of the width the level reaches.
+pub fn dots_mark(at: ui.Rect, kind: u32, a: f32 = 0.0, b: f32 = 0.0) -> ui.PaintRect {
+    ui.PaintRect { at, material: DOTS, fill: ui.Color { r: kind.to_f32(), g: a, b: b, a: 1.0 } }
+}
+
+/// The scene in the box `at`, which ends at the window's lower right corner. `light` is 0 to 1.
+pub fn scene_mark(at: ui.Rect, which: Scenery, light: f32, strength: f32) -> ui.PaintRect {
+    ui.PaintRect { at, material: SCENE, fill: ui.Color { r: which.index().to_f32(), g: light, b: strength, a: 1.0 } }
+}
+
+priv const MARKS: str = """
+#define NABZ_IN QuadVOut in [[stage_in]], device const QuadInst *quads [[buffer(0)]], constant FrameUniforms &u [[buffer(1)]],     device const ClipRect *clips [[buffer(2)]], constant float2 &target_px [[buffer(4)]]
+#define NABZ_CLIP     device const QuadInst &q = quads[in.iid];     float2 pt = frag_pt(in.pos, u.viewport_pt, target_px, u.scale);     float aa = 0.5f / max(u.scale, 1.0f);     float cover = 1.0f;     if ((q.flags & 32u) != 0u) { uint slot = q.flags >> 16u; if (slot >= 16384u) discard_fragment(); cover = clip_coverage(clips[slot], pt, aa); }     else if (clip_reject(q.clip, pt)) discard_fragment();
+
+static float linear1(float c) { return c <= 0.04045f ? c / 12.92f : pow((c + 0.055f) / 1.055f, 2.4f); }
+static float3 linear3(float3 c) { return float3(linear1(c.x), linear1(c.y), linear1(c.z)); }
+static float3 srgb(uint h) { return float3(float((h >> 16) & 255u), float((h >> 8) & 255u), float(h & 255u)) / 255.0f; }
+static float3 rgb(uint h) { return linear3(srgb(h)); }
+
+// Ordered dots: Bayer 8 by 8, as a threshold between 0 and 1.
+static float bayer8(uint2 p) {
+    uint v = 0u;
+    for (uint b = 0u; b < 3u; b++) {
+        uint x = (p.x >> b) & 1u, y = (p.y >> b) & 1u;
+        v += (2u * (x ^ y) + y) << (2u * (2u - b));
+    }
+    return (float(v) + 0.5f) / 64.0f;
+}
+
+// The cell of `size` points under the pixel: its middle in points, and the threshold of its dot.
+static float3 cell(float4 pos, float scale, float size) {
+    float px = max(1.0f, round(size * scale));
+    float2 at = floor(pos.xy / px);
+    return float3((at + 0.5f) * px / max(scale, 1e-4f), bayer8(uint2(at)));
+}
+
+// Which of the shades 0 to n a light of 0 to 1 lands on, 0 being none.
+static int shade(float light, int n, float threshold) {
+    float v = clamp(light, 0.0f, 0.9999f) * float(n);
+    return int(floor(v)) + (fract(v) > threshold ? 1 : 0);
+}
+
+constant uint REDS[7] = { 0x1C080Bu, 0x3B0C14u, 0x70101Fu, 0xB3172Cu, 0xEE2F42u, 0xFF7F83u, 0xFFE9E2u };
+constant uint GREYS[4] = { 0x1C1718u, 0x3A3334u, 0x6D6462u, 0xA79C98u };
+constant uint MAUVES[3] = { 0x1A1013u, 0x331F24u, 0x513339u };
+
+static float segment(float2 p, float2 a, float2 b) {
+    float2 ab = b - a, ap = p - a;
+    return length(ap - ab * clamp(dot(ap, ab) / max(dot(ab, ab), 1e-6f), 0.0f, 1.0f));
+}
+
+// Grey below a quarter, wine to three quarters, full red above, blended across each limit.
+static float3 tone(float load) {
+    float3 idle = srgb(0x5d5655u), wine = srgb(0xb81d32u), red = srgb(0xe11b33u);
+    if (load < 0.2f) return linear3(idle);
+    if (load < 0.3f) return linear3(mix(idle, wine, (load - 0.2f) * 10.0f));
+    if (load < 0.7f) return linear3(wine);
+    if (load < 0.8f) return linear3(mix(wine, red, (load - 0.7f) * 10.0f));
+    return linear3(red);
+}
+
+// The alpha that, blended in linear light, looks as `a` does blended in sRGB over the graph's well.
+static float alike(float a, float3 over) {
+    float base = 18.0f / 255.0f;
+    return (linear1(mix(base, over.x, a)) - linear1(base)) / max(linear1(over.x) - linear1(base), 1e-4f);
+}
+
+fragment QuadFOut line_fs(NABZ_IN) {
+    NABZ_CLIP
+    float2 size = q.rect.zw, p = pt - q.rect.xy;
+    // Each column belongs to one quad only, or the joins show as dots.
+    if (p.x < 0.0f || p.x >= size.x) discard_fragment();
+    float alpha = max(float(q.fill.w), 1e-4f);
+    int code = int(round(float(q.second_ink.w) / alpha * 32.0f)) - 1;
+    int kind = code % 3, dots = (code / 3) % 2, n = code / 6 + 1;
+    float v[8];
+    float3 a = float3(q.fill.xyz) / alpha, b = float3(q.second_ink.xyz) / max(float(q.second_ink.w), 1e-4f);
+    v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = b.x; v[4] = b.y; v[5] = b.z;
+    v[6] = float(q.radii.x); v[7] = float(q.border.x) - 1.0f;
+    float step = size.x / float(n);
+    float room = size.y - 3.0f, floor_y = size.y - 1.0f;
+    // The readings at -1 to n + 1 steps.
+    float2 points[7];
+    for (int k = 0; k <= n + 2; k++) {
+        float value = k == n + 2 ? v[6] : v[k];
+        points[k] = float2(float(k - 1) * step, floor_y - saturate(value) * room);
+    }
+    float d = 1e4f;
+    for (int k = 0; k < n + 2; k++) d = min(d, segment(p, points[k], points[k + 1]));
+    float line = saturate((0.55f + aa - d) / (2.0f * aa));
+    float load = v[7];
+    float3 ink = kind == 0 ? tone(load) : kind == 1 ? rgb(0xff5a62u) : linear3(mix(srgb(0x120e10u), srgb(0xf4eae4u), 0.85f));
+    float4 under = float4(0.0f);
+    if (dots == 0) {
+        int k = clamp(int(floor(p.x / step)), 0, n - 1) + 1;
+        float y = mix(points[k].y, points[k + 1].y, saturate((p.x - points[k].x) / step));
+        float3 over = kind == 1 ? srgb(0xd8152du) : srgb(0xf4eae4u);
+        float strength = kind == 1 ? 0.13f : 0.06f;
+        if (kind == 0) {
+            over = load < 0.25f ? srgb(0xf4eae4u) : load < 0.75f ? srgb(0xb81d32u) : srgb(0xe11b33u);
+            strength = load < 0.2f ? 0.04f : load < 0.3f ? 0.04f + (load - 0.2f) * 0.8f : load < 0.7f ? 0.12f : load < 0.8f ? 0.12f + (load - 0.7f) * 0.6f : 0.18f;
+        }
+        float fill = saturate((p.y - y) / (2.0f * aa) + 0.5f) * alike(strength, over);
+        under = float4(linear3(over) * fill, fill);
+    } else {
+        bool big = size.y > 60.0f;
+        float3 c = cell(in.pos, u.scale, big ? 1.5f : 1.0f);
+        float2 m = c.xy - q.rect.xy;
+        int k = clamp(int(floor(m.x / step)), -1, n) + 1;
+        float e = mix(points[k].y, points[k + 1].y, saturate((m.x - points[k].x) / step));
+        float light = m.y < e ? (big ? 0.2f * exp((m.y - e) / 14.0f) : 0.0f)
+            : big ? 0.66f * exp((e - m.y) / 9.0f) + 0.34f * exp((e - m.y) / 60.0f)
+            : 0.62f * exp((e - m.y) / 7.0f) + 0.12f;
+        bool grey = kind == 2 || (kind == 0 && load < 0.25f);
+        int s = shade(light, grey ? 4 : 7, c.z);
+        if (s > 0) under = float4(rgb(grey ? GREYS[s - 1] : REDS[s - 1]), 1.0f);
+    }
+    float4 o = float4(ink * line, line) + under * (1.0f - line);
+    o *= cover * alpha;
+    if (o.a <= 0.001f) discard_fragment();
+    return quad_over(o);
+}
+
+fragment QuadFOut dots_fs(NABZ_IN) {
+    NABZ_CLIP
+    float2 size = q.rect.zw, p = pt - q.rect.xy;
+    if (p.x < 0.0f || p.x >= size.x || p.y < 0.0f || p.y >= size.y) discard_fragment();
+    float alpha = max(float(q.fill.w), 1e-4f);
+    float3 f = float3(q.fill.xyz) / alpha;
+    int kind = int(round(f.x));
+    float3 c = cell(in.pos, u.scale, 1.0f);
+    float2 m = c.xy - q.rect.xy;
+    float light;
+    if (kind < 2) light = f.y + f.z * m.y;
+    else if (kind == 2) {
+        float reach = f.y * size.x;
+        light = 0.4f * (m.x < reach ? 1.0f : exp((reach - m.x) / 9.0f)) * exp((m.y - size.y) / 5.0f);
+    } else {
+        float z = m.x / size.x;
+        light = z < 0.28f ? 1.0f : max(0.0f, 1.0f - (z - 0.28f) / 0.46f);
+    }
+    int s = shade(light, kind == 1 ? 4 : kind == 3 ? 3 : 7, c.z);
+    if (s <= 0) discard_fragment();
+    float3 ink = rgb(kind == 1 ? GREYS[s - 1] : kind == 3 ? MAUVES[s - 1] : REDS[s - 1]);
+    float o = cover * alpha;
+    return quad_over(float4(ink * o, o));
+}
+
+// Rings around a glowing core, or a lit rim. It only changes when the load does.
+fragment QuadFOut scene_fs(NABZ_IN) {
+    NABZ_CLIP
+    float2 size = q.rect.zw;
+    float alpha = max(float(q.fill.w), 1e-4f);
+    float3 f = float3(q.fill.xyz) / alpha;
+    float3 c = cell(in.pos, u.scale, 1.5f);
+    float2 m = c.xy;
+    float W = q.rect.x + size.x, H = q.rect.y + size.y;
+    float fade = saturate((m.y - q.rect.y) / 50.0f) * (0.52f + 0.48f * f.y);
+    float red = 0.0f, grey = 0.0f;
+    if (f.x < 0.5f) {
+        // In a low box the rings draw in, so the core is never cut by the window's edge.
+        float grow = saturate((size.y - 90.0f) / 134.0f), k = mix(0.56f, 1.0f, grow);
+        float2 o = float2(W - 104.0f, H - min(size.y * 0.5f, 112.0f));
+        float step = 46.0f * k;
+        float2 r = m - o;
+        float d = length(r);
+        float i = floor(d / step + 0.5f);
+        float off = (d - i * step) / 1.7f;
+        float ring = i > 0.5f ? exp(-off * off) * (0.62f + 0.38f * sin(2.0f * atan2(r.y, r.x) + 1.9f * i)) * exp(-d / 330.0f) : 0.0f;
+        grey = i > 2.5f ? (ring * 0.95f + exp(-min(abs(r.x), abs(r.y)) / 0.9f) * 0.16f) * fade : 0.0f;
+        float core = d / (12.0f * k);
+        red = ((i <= 2.5f ? ring * 0.85f : 0.0f) + 0.5f * exp(-core * core) + 0.36f * exp(-d / (26.0f * k)) + 0.14f * exp(-d / (85.0f * k))) * fade;
+    } else {
+        float R = 760.0f, cx = W - 130.0f, fx = W - 104.0f;
+        float cy = max(H - 190.0f, q.rect.y + 32.0f) + R;
+        float fy = cy - sqrt(R * R - (fx - cx) * (fx - cx));
+        float dd = length(m - float2(cx, cy)) - R;
+        float side = (m.x - fx) / 330.0f;
+        float v = dd > 0.0f ? 0.62f * exp(-dd / 20.0f) + 0.2f * exp(-dd / 75.0f)
+            : 0.8f * exp(dd / 7.0f) + 0.26f * exp(dd / 60.0f) * (0.6f + 0.4f * sin(dd / 9.0f));
+        float fl = length(float2((m.x - fx) * 0.62f, m.y - fy));
+        // The flare peaks where Pulse's core does, short of white.
+        v = v * exp(-side * side) + 0.45f * exp(-fl / 17.0f) + 0.2f * exp(-fl / 60.0f);
+        red = v * 0.8f * fade;
+    }
+    int s = shade(red, 7, c.z);
+    float3 ink;
+    if (s > 0) ink = rgb(REDS[s - 1]);
+    else {
+        s = shade(grey, 4, c.z);
+        if (s <= 0) discard_fragment();
+        ink = rgb(GREYS[s - 1]);
+    }
+    float o = cover * alpha * f.z;
+    return quad_over(float4(ink * o, o));
+}
+"""

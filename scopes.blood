@@ -1,0 +1,322 @@
+/// The cores of Trace and Dither: each with its recent history, or as one upright bar. And the line
+/// that draws a history, here and in the panel.
+namespace nabz
+
+priv const SCOPE_GAP: f32 = 6.0
+/// Readings a core's line shows at most.
+priv const SCOPE_READINGS: u64 = 60
+priv const KIND_H: f32 = 18.0
+/// Readings whose highest is a column's peak.
+priv const PEAK_OVER: u64 = 10
+
+/// One channel of two colours, `t` of the way from `a` to `b`.
+priv fn part(a: u32, b: u32, shift: u32, t: f32) -> u32 {
+    let from = ((a >> shift) & 255).to_f32()
+    let to = ((b >> shift) & 255).to_f32()
+    (from + (to - from) * t + 0.5).to_u32() << shift
+}
+
+pub fn mix(a: u32, b: u32, t: f32) -> u32 {
+    let t = std.num.clamp(t, 0.0, 1.0)
+    part(a, b, 16, t) | part(a, b, 8, t) | part(a, b, 0, t)
+}
+
+/// A core's colour: grey below a quarter, wine to three quarters, full red above, blended across
+/// each limit so that a core hovering at one does not flicker.
+pub fn tone(load: f32) -> u32 {
+    if load < 0.2 { IDLE } else if load < 0.3 { mix(IDLE, WINE, (load - 0.2) * 10.0) } else if load < 0.7 { WINE } else if load < 0.8 { mix(WINE, RED, (load - 0.7) * 10.0) } else { RED }
+}
+
+/// Where the shown reading is on the tape.
+pub fn App.shown_at(a: App) -> Option<u64> {
+    if a.rewound { return a.tape.find(a.seq) }
+    let n = a.tape.len()
+    if n == 0 { .None } else { .Some(n - 1) }
+}
+
+priv fn App.load_of_core(a: App, i: u64) -> f32 { if i < a.snap.loads.len() { std.num.clamp(a.snap.loads[i], 0.0, 1.0) } else { 0.0 } }
+
+/// The highest load of core `i` in the ten readings up to the shown one.
+pub fn App.peak(a: App, i: u64) -> f32 {
+    let top = a.load_of_core(i)
+    if a.shown_at() is .Some(at) {
+        for k in 0..std.num.min(PEAK_OVER, at + 1) { top = std.num.max(top, a.tape.load_at(at - k, i)) }
+    }
+    top
+}
+
+/// What core `i` is drawn at: gliding from what it showed before.
+pub fn App.load_now(a: App, i: u64) -> f32 {
+    let x = a.load_of_core(i)
+    if !a.motion.data.running() || i >= a.motion.from.len() { return x }
+    a.motion.from[i].0 + (x - a.motion.from[i].0) * a.glided()
+}
+
+priv fn App.peak_drawn(a: App, i: u64) -> f32 {
+    let x = a.peak(i)
+    if !a.motion.data.running() || i >= a.motion.from.len() { return x }
+    a.motion.from[i].1 + (x - a.motion.from[i].1) * a.glided()
+}
+
+/// Points the lines still have to slide, of a step of `step`.
+pub fn App.slide(a: App, step: f32) -> f32 { if a.motion.slide && a.motion.data.running() { (1.0 - a.glided()) * step } else { 0.0 } }
+
+// ---- A history line ----
+
+/// A line through `ys`, oldest first and each 0 to 1, in the box at (x, y). The newest lies at the
+/// right edge; those before it `step` apart, and still `shift` to the right of where they are going.
+/// What lies left of the box is cut off.
+pub fn history(mut v: ui.View<Msg>, ys: [f32], x: f32, y: f32, w: f32, h: f32, step: f32, shift: f32, kind: u32, dots: bool, load: f32 = 0.0) {
+    if ys.len < 2 { return }
+    let at: Vec<(f32, f32)> = Vec.with_capacity(ys.len)
+    for i in 0..ys.len {
+        let back = ys.len - 1 - i
+        let px = if back == 0 { x + w } else { x + w - back.to_f32() * step + shift }
+        if px <= x { at.clear() }
+        // The one point left of the box says where the line comes in from.
+        at.push((px, ys[i]))
+    }
+    if at.len() < 2 { return }
+    if at[0].0 < x {
+        let (x0, y0) = at[0]
+        let (x1, y1) = at[1]
+        at[0] = (x, y0 + (y1 - y0) * ((x - x0) / std.num.max(x1 - x0, 0.001)))
+    }
+    let n = at.len()
+    let i: u64 = 0
+    while i + 1 < n {
+        let wide = at[i + 1].0 - at[i].0
+        let k: u64 = 1
+        // Equal steps share a quad.
+        while k < LINE_SEGMENTS && i + k + 1 < n && ((at[i + k + 1].0 - at[i + k].0) - wide).abs() < 0.01 { k += 1 }
+        if wide > 0.02 {
+            let values = [0.0f32; 8]
+            values[0] = at[if i > 0 { i - 1 } else { 0 }].1
+            for j in 0..=k { values[1 + j] = at[i + j].1 }
+            values[6] = at[std.num.min(i + k + 1, n - 1)].1
+            values[7] = load
+            let _ = v.paint_rect(line_mark(ui.Rect.new(at[i].0, y, at[i + k].0 - at[i].0, h), values, k, kind, dots))
+        }
+        i += k
+    }
+}
+
+/// How high on a line's box the value `v` lies.
+pub fn line_y(v: f32, y: f32, h: f32) -> f32 { y + h - 1.0 - std.num.clamp(v, 0.0, 1.0) * (h - 3.0) }
+
+// ---- Layout ----
+
+/// How Scopes are cut: cells across a row, and a cell's size.
+@derive(Copy) priv struct Cells { across: u64, w: f32, h: f32 }
+
+priv fn App.cells(a: App, w: f32) -> Cells {
+    let n = a.snap.loads.len()
+    let across: u64 = if n <= 15 { 5 } else if a.w > 1000.0 { 8 } else { 7 }
+    if n > 32 { across = std.num.max(across, (n + 5) / 6) }
+    let cw = (w - SCOPE_GAP * (across - 1).to_f32()) / across.to_f32()
+    Cells { across, w: cw, h: if n <= 15 { 32.0 } else if cw < 90.0 { 30.0 } else { 26.0 } }
+}
+
+priv fn App.kind_name(a: App, from: u64) -> str {
+    if from < a.snap.kinds.len() && a.snap.kinds[from] != "" { a.snap.kinds[from].clone() } else { "Cores" }
+}
+
+/// How much further apart than two columns two kinds side by side stand.
+priv const KIND_GAP: f32 = 20.0
+
+/// Width the columns side by side have to themselves: all but what parts the kinds.
+priv fn columns_room(s: Snapshot, w: f32) -> f32 {
+    let parts: u64 = 0
+    let from = group_end(s, 0)
+    while from < s.loads.len() { parts += 1; from = group_end(s, from) }
+    w - KIND_GAP * parts.to_f32()
+}
+
+/// Whether so many columns need a row for each kind.
+priv fn stacked(s: Snapshot, w: f32) -> bool { columns_room(s, w) / s.loads.len().to_f32() < 30.0 }
+
+priv fn column_h(n: u64, stacked: bool) -> f32 { if stacked { 68.0 } else if n <= 15 { 112.0 } else { 104.0 } }
+
+/// Height the cores take.
+pub fn App.core_band(a: App, w: f32) -> f32 {
+    let n = a.snap.loads.len()
+    if n == 0 { return 60.0 }
+    if a.settings.cores == .Columns {
+        if !stacked(a.snap, w) { return KIND_H + column_h(n, false) + 10.0 }
+        let tall: f32 = -3.0
+        let from: u64 = 0
+        while from < n { from = group_end(a.snap, from); tall += KIND_H + column_h(n, true) + 6.0 }
+        return tall
+    }
+    let c = a.cells(w)
+    let tall: f32 = 0.0
+    let from: u64 = 0
+    while from < n {
+        let to = group_end(a.snap, from)
+        let rows = (to - from + c.across - 1) / c.across
+        tall += KIND_H + rows.to_f32() * (c.h + 4.0) + 2.0
+        from = to
+    }
+    tall
+}
+
+// ---- Drawing ----
+
+/// The top of text whose baseline is to lie at `y`.
+pub fn top_of(y: f32, size: f32) -> f32 { y - size * 0.85 - 3.0 }
+
+/// Text in any colour, painted on the open group.
+pub fn put_ink(mut v: ui.View<Msg>, s: str, x: f32, base: f32, w: f32, size: f32, face: u8, color: ui.Color, align: ui.TextAlign = ui.TextAlign.Left) {
+    let _ = v.paint_text(s, ui.PaintText { at: ui.Rect.new(x, top_of(base, size), w, size + 6.0), color, font: ui.Font { size_pt: size, face, align, tabular_digits: true } })
+}
+
+/// A kind of cores and its average: "Super · 5 cores ... 33%".
+priv fn kind_head(a: App, mut v: ui.View<Msg>, from: u64, to: u64, x: f32, y: f32, w: f32) {
+    let sum: f32 = 0.0
+    for i in from..to { sum += a.load_of_core(i) }
+    let average = whole(sum / (to - from).to_f32())
+    let kind = a.kind_name(from)
+    let count = to - from
+    let title = if kind == "Cores" { "$count cores" } else { "$kind · $count ${if count == 1 { "core" } else { "cores" }}" }
+    let f = ui.Font.sized(11.0, ui.FACE_SEMIBOLD)
+    let room = w - v.measure_text(average, f) - 6.0
+    if v.measure_text(title, f) > room { title = kind.clone() }
+    put_ink(mut v, fit(mut v, title, room, f), x, y + 10.0, room, 11.0, ui.FACE_SEMIBOLD, ink(BONE, 0.72))
+    put_ink(mut v, average, x, y + 10.0, w, 11.0, ui.FACE_SEMIBOLD, ink(BONE, 0.62), .Right)
+}
+
+priv fn cell_style(mut v: ui.View<Msg>, t: Theme, hot: bool) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(ink(t.well, 1.0)), radius: t.r_row, border_w: 1.0, border: .Some(if hot { ink(RED, 0.5) } else { ink(t.rule, 1.0) }), clip_children: true })
+}
+
+/// One core with its history: number, percentage, line, and a dot for now.
+priv fn core_scope(a: App, mut v: ui.View<Msg>, i: u64, c: Cells, t: Theme) {
+    let load = a.load_of_core(i)
+    let drawn = a.load_now(i)
+    let dots = a.settings.look == .Dither
+    v.stack_ix(i, ui.Box { w: .Fixed(c.w), h: .Fixed(c.h), style: cell_style(mut v, t, drawn > 0.75) }) { mut v =>
+        v.describe_label("Core ${i + 1}, ${whole(load)}")
+        let wide = c.w >= 150.0
+        let tiny = c.w < 90.0
+        let ex: f32 = if wide { 54.0 } else if c.w > 100.0 { 48.0 } else { 45.0 }
+        let base: f32 = if tiny { 11.5 } else { c.h * 0.5 + 4.0 }
+        let number: f32 = if wide { 9.5 } else { 8.5 }
+        let size: f32 = if wide { 11.5 } else if tiny { 10.0 } else { 10.5 }
+        put_ink(mut v, "${i + 1}", if wide { 8.0 } else { 5.0 }, base, 24.0, number, ui.FACE_MEDIUM, ink(BONE, 0.42))
+        let value = if load >= 0.75 { ink(BRIGHT, 1.0) } else { ink(BONE, if load < 0.25 { 0.6 } else { 0.95 }) }
+        put_ink(mut v, whole(load), 0.0, base, if tiny { c.w - 5.0 } else { ex }, size, ui.FACE_SEMIBOLD, value, .Right)
+        let x: f32 = if tiny { 5.0 } else { ex + (if wide { 7.0 } else { 5.0 }) }
+        let w = if tiny { c.w - 10.0 } else { c.w - x - 7.0 }
+        let y: f32 = if tiny { 14.0 } else { 4.0 }
+        let h = if tiny { 14.0 } else { c.h - 8.0 }
+        fill(mut v, x, y + h * 0.5, w, 1.0, over(a.theme().well, BONE, 0.06))
+        let n = std.num.clamp(std.f32.round(w / 1.7).to_u64(), 2u64, SCOPE_READINGS)
+        let step = w / (n - 1).to_f32()
+        let ys: Vec<f32> = []
+        if a.shown_at() is .Some(at) {
+            // One more than shown: it slides out at the left.
+            let older = std.num.min(n, at)
+            for k in 0..older { ys.push(a.tape.load_at(at - older + k, i)) }
+        }
+        ys.push(drawn)
+        history(mut v, ys.view_of(), x, y, w, h, step, a.slide(step), LINE_CORE, dots, drawn)
+        let dot = if drawn >= 0.75 { ink(BRIGHT, 1.0) } else { ink(BONE, if drawn < 0.25 { 0.5 } else { 0.9 }) }
+        fill(mut v, x + w - 1.5, line_y(drawn, y, h) - 1.5, 3.0, 3.0, dot)
+    }
+}
+
+priv fn scopes(a: App, mut v: ui.View<Msg>, w: f32, band: f32) {
+    let t = a.theme()
+    let c = a.cells(w)
+    let n = a.snap.loads.len()
+    v.col("cores", ui.Box { w: .Fixed(w), h: .Fixed(band) }) { mut v =>
+        let from: u64 = 0
+        while from < n {
+            let to = group_end(a.snap, from)
+            v.stack_ix(from, ui.Box { w: .Fixed(w), h: .Fixed(KIND_H) }) { mut v => kind_head(a, mut v, from, to, 0.0, 0.0, w) }
+            let first = from
+            while first < to {
+                let end = std.num.min(to, first + c.across)
+                v.row_at("row", first, ui.Box { w: .Fixed(w), h: .Fixed(c.h + 4.0), gap: SCOPE_GAP }) { mut v =>
+                    for i in first..end { core_scope(a, mut v, i, c, t) }
+                }
+                first = end
+            }
+            v.spacer("after$from", .Fill, .Fixed(2.0))
+            from = to
+        }
+    }
+}
+
+/// One upright bar with the highest of the last readings above it.
+priv fn column_cell(a: App, mut v: ui.View<Msg>, i: u64, w: f32, h: f32, t: Theme) {
+    let load = a.load_of_core(i)
+    let drawn = a.load_now(i)
+    let dots = a.settings.look == .Dither
+    let big = w >= 40.0
+    v.stack_ix(i, ui.Box { w: .Fixed(w), h: .Fixed(h), style: cell_style(mut v, t, drawn > 0.75) }) { mut v =>
+        v.describe_label("Core ${i + 1}, ${whole(load)}")
+        let room = h - (if big { 39.0 } else { 37.0 })
+        let base = h - 17.0
+        let bar: f32 = if big { 21.0 } else { std.num.max(9.0, w * 0.5) }
+        let x = std.f32.round((w - bar) * 0.5)
+        if big {
+            for k in [0.25f32, 0.5, 0.75] { fill(mut v, 1.0, base - room * k, if k == 0.5 { 10.0 } else { 6.0 }, 1.0, over(t.well, BONE, 0.16)) }
+        }
+        let tall = room * drawn
+        let color = tone(drawn)
+        if dots && tall >= 0.5 {
+            // The light falls off from the lit top edge downward.
+            let top = if drawn < 0.25 { 0.62 } else { 0.3 + 0.4 * drawn }
+            let _ = v.paint_rect(dots_mark(ui.Rect.new(x, base - tall, bar, tall), if drawn < 0.25 { DOTS_GREY } else { DOTS_RED }, top + 0.06, -0.8 * top / room))
+            fill(mut v, x, base - tall, bar, 1.5, ink(if drawn >= 0.75 { BRIGHT } else { color }, 1.0))
+        } else if tall >= 0.5 { fill(mut v, x, base - tall, bar, tall, ink(color, 1.0), 1.0) }
+        fill(mut v, x - 2.0, base - room * a.peak_drawn(i), bar + 4.0, 1.0, over(t.well, BONE, 0.45))
+        let value = if load >= 0.75 { ink(BRIGHT, 1.0) } else { ink(BONE, 0.9) }
+        put_ink(mut v, if big { whole(load) } else { fixed((load * 100.0).to_f64(), 0) }, 0.0, 13.0, w, if big { 10.5 } else { 9.5 }, ui.FACE_SEMIBOLD, value, .Center)
+        put_ink(mut v, "${i + 1}", 0.0, h - 5.0, w, if big { 9.5 } else { 8.5 }, ui.FACE_MEDIUM, ink(BONE, 0.5), .Center)
+    }
+}
+
+priv fn columns_of(a: App, mut v: ui.View<Msg>, w: f32, band: f32) {
+    let t = a.theme()
+    let tall = stacked(a.snap, w)
+    let outer = ui.Box { w: .Fixed(w), h: .Fixed(band), gap: if tall { 6.0 } else { 0.0 } }
+    if tall { v.col("cores", outer) { mut v => kinds_of_columns(a, mut v, w, t) } } else { v.row("cores", outer) { mut v => kinds_of_columns(a, mut v, w, t) } }
+}
+
+/// Each kind's heading over its columns, side by side or one above another.
+priv fn kinds_of_columns(a: App, mut v: ui.View<Msg>, w: f32, t: Theme) {
+    let n = a.snap.loads.len()
+    let tall = stacked(a.snap, w)
+    let h = column_h(n, tall)
+    let each = (columns_room(a.snap, w) + 5.0) / n.to_f32()
+    let from: u64 = 0
+    let first = true
+    while from < n {
+        let to = group_end(a.snap, from)
+        let k = to - from
+        let step = if tall { (w + 4.0) / k.to_f32() } else { each }
+        let cw = std.num.min(if tall { 52.0 } else { 99.0 }, step - 5.0)
+        let gap = step - cw
+        let wide = k.to_f32() * step - gap
+        if !tall && !first { v.spacer("g$from", .Fixed(KIND_GAP + gap), .Fixed(1.0)) }
+        v.col_at("kind", from, ui.Box { w: .Fixed(wide), h: .Fixed(KIND_H + h) }) { mut v =>
+            v.stack("head", ui.Box { w: .Fixed(wide), h: .Fixed(KIND_H) }) { mut v => kind_head(a, mut v, from, to, 0.0, 0.0, wide) }
+            v.row("bars", ui.Box { w: .Fixed(wide), h: .Fixed(h), gap }) { mut v =>
+                for i in from..to { column_cell(a, mut v, i, cw, h, t) }
+            }
+        }
+        first = false
+        from = to
+    }
+}
+
+/// The cores of Trace and Dither.
+pub fn plain_cores(a: App, mut v: ui.View<Msg>, w: f32, band: f32) {
+    if a.snap.loads.is_empty() {
+        v.stack("cores", ui.Box { w: .Fixed(w), h: .Fixed(band) }) { mut v => put(mut v, "Reading cores…", 0.0, 0.0, w, 12.0, ui.FACE_SEMIBOLD, 0.6) }
+        return
+    }
+    match a.settings.cores { .Scopes => scopes(a, mut v, w, band), .Columns => columns_of(a, mut v, w, band) }
+}

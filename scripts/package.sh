@@ -68,6 +68,15 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 plutil -lint "$app/Contents/Info.plist" >/dev/null
+
+# A test build of the updater may be pointed at another server. It never leaves this folder as Nabz.app.
+if grep -qa 'NABZ-TEST-BUILD' "$exe"; then
+    echo "This binary was built with NABZ_UPDATE_TEST. Not packaged." >&2
+    exit 1
+fi
+if grep -q '^#define NABZ_RELEASE_KEY "PASTE-' native/release.h; then
+    echo "Note: no release key in native/release.h, so this build will not update itself. See scripts/release-key.sh." >&2
+fi
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"
 

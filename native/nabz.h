@@ -88,7 +88,9 @@ void nabz_set_dock_icon(void);
 void nabz_lean_window(void);
 
 // menu.m. Closing the window hides it, frees its frames and puts Nabz in the menu bar.
-enum { NABZ_ACTIVE = 1, NABZ_CLOSED = 2, NABZ_OPENING = 4 }; // OPENING: draw one frame, then nabz_show_window
+// OPENING: draw one frame, then nabz_show_window. MENU_OPEN: somebody has the menu bar menu open.
+// REDUCE_MOTION: as set in macOS, under Accessibility.
+enum { NABZ_ACTIVE = 1, NABZ_CLOSED = 2, NABZ_OPENING = 4, NABZ_MENU_OPEN = 8, NABZ_REDUCE_MOTION = 16 };
 void nabz_keep_window(void);
 uint32_t nabz_window_state(void);
 void nabz_show_window(void);
@@ -97,15 +99,17 @@ uint32_t nabz_untouched_s(void); // seconds since anyone touched this Mac's keyb
 void nabz_relax(void);           // gives unused heap pages back
 #define NABZ_SETTINGS 0xffffffffu // from nabz_chosen: Settings, not a process
 #define NABZ_NIGHT 0xfffffffeu    // the overnight card
-#define NABZ_DESK 0xfffffffdu     // Clear the desk
-#define NABZ_NEWS 0xfffffffcu     // a newer version: open its page
+#define NABZ_APPS 0xfffffffdu     // Open apps
+#define NABZ_UPDATE 0xfffffffcu   // "Update to 0.4.0…": opens the window on Settings
+#define NABZ_RESTART 0xfffffffbu  // "Restart to update to 0.4.0": no window
 // First line: the menu bar text. Then "name\tfigure\tthousandths\tnote" for a vital, "pid\tname\tfigure" for an app.
 // Under Memory, one line of what it is made of: "parts", then "thousandths of total\tfigure" for App, Wired,
 // Compressed and Cached, then the swap figure. "–" is unknown. A note on Memory means pressure.
 // "status\ttag\twords\ttooltip\t" is a line of its own after Memory; tag is one of the numbers above, or a pid.
 // An app row may have a fourth and fifth field: the tooltip, and "" ("pid\tname\tfigure\ttooltip\t").
-// The vial is filled to level, 0 to 1, and turns red from 65%, or when pressure (as in nabz_system) is high.
-void nabz_menu(const uint8_t *text, size_t len, uint32_t pressure, float level);
+// With dot, a round dot says the pressure (as in nabz_system): green, orange or red. The tooltip and VoiceOver
+// say it in words.
+void nabz_menu(const uint8_t *text, size_t len, uint32_t pressure, uint32_t dot);
 void nabz_quit_on_close(uint32_t on);
 
 // prefs.m. Kept in Nabz's own preferences. The login item is only touched when somebody asks for it.
@@ -137,9 +141,73 @@ void nabz_copy(const uint8_t *text, size_t len);
 uint32_t nabz_reveal(uint32_t pid, uint64_t start_us); // its app or program in Finder. 0 when it could not
 void nabz_open_port(uint32_t port);                    // http://localhost:port in the browser
 
-// Off unless the person turned it on. Then one GET a day to GitHub's public list of releases, without anything
-// about the person or the Mac. Never downloads or installs anything.
-void nabz_news_on(uint32_t on);
-int32_t nabz_news(uint8_t *out, size_t cap); // "0.3" when that is newer than this and was not dismissed, else 0
-void nabz_news_open(void);
-void nabz_news_dismiss(void);
+// menu.m. This copy's version, "0.3.0", into out. Returns its length, 0 for a bare binary.
+uint32_t nabz_version(uint8_t *out, size_t cap);
+// end.m. Brings that app to the front, so that its own question (to save, say) is seen. 0 when it could not.
+uint32_t nabz_show_app(uint32_t pid, uint64_t start_us);
+
+// update.m. Nabz updating itself; main thread only, nothing here waits for the network or the disk. Only ever
+// installs what the release key signed, and leaves a working Nabz whatever fails. See the top of update.m.
+enum { NABZ_UPDATE_OFF, NABZ_UPDATE_TELL, NABZ_UPDATE_AUTO };
+enum {
+    NABZ_UPDATE_IDLE,        // nothing known: nothing was asked, or the mode is Off
+    NABZ_UPDATE_CHECKING,
+    NABZ_UPDATE_CURRENT,     // this is the newest
+    NABZ_UPDATE_FOUND,       // version is newer; nabz_update_install fetches and installs it
+    NABZ_UPDATE_DOWNLOADING, // percent; then checking and unpacking at 100
+    NABZ_UPDATE_READY,       // checked and waiting: "Restart now", or a quiet moment
+    NABZ_UPDATE_INSTALLING,  // Nabz is about to quit and open again
+    NABZ_UPDATE_FAILED,      // why
+    NABZ_UPDATE_CANNOT,      // version is newer, but this copy cannot replace itself: why, and offer the page
+    NABZ_UPDATE_OFFLINE,
+};
+enum {
+    NABZ_WHY_NONE,
+    NABZ_WHY_OFFLINE,
+    NABZ_WHY_SERVER,       // GitHub answered something else than hoped
+    NABZ_WHY_SIGNATURE,    // the .sig is not signed by the release key
+    NABZ_WHY_NOT_NEWER,    // signed, but not the version listed, or not newer than this
+    NABZ_WHY_SIZE,
+    NABZ_WHY_HASH,
+    NABZ_WHY_IMAGE,        // the disk image could not be mounted
+    NABZ_WHY_BUNDLE,       // what is in it failed a check
+    NABZ_WHY_SPACE,        // could not be written; most often a full disk
+    NABZ_WHY_CANCELLED,    // never shown
+    NABZ_WHY_BUSY,         // another copy of Nabz is open, or is updating
+    NABZ_WHY_SWAP,         // the two copies could not be exchanged
+    NABZ_WHY_STAYED,       // Nabz did not quit to be replaced
+    NABZ_WHY_DID_NOT_OPEN, // tried before: the new one did not open. nabz_update_install tries again
+    // The rest come with CANNOT.
+    NABZ_WHY_NOT_APP,      // a bare binary
+    NABZ_WHY_TRANSLOCATED, // run by macOS from a hidden place: move it to Applications
+    NABZ_WHY_READONLY,     // run from the disk image
+    NABZ_WHY_PERMISSION,   // the folder or the app is not this person's to change
+    NABZ_WHY_VOLUME,       // the disk cannot exchange two folders in one step
+    NABZ_WHY_CHANGED,      // the app on disk is not the one running
+    NABZ_WHY_NO_KEY,       // built without a release key
+    NABZ_WHY_UNSIGNED,     // that release has no .sig
+    NABZ_WHY_MACOS,        // that release needs a newer macOS
+};
+enum { NABZ_UPDATE_INTRODUCE = 1, NABZ_UPDATE_DISMISSED = 2 }; // INTRODUCE: say once that it updates itself
+typedef struct {
+    uint32_t state, why, percent, mode, flags, pad;
+    uint8_t version[32]; // the newer version, "0.4.0", NUL-padded; empty when none is known
+} nabz_update;           // 56 bytes
+_Static_assert(sizeof(nabz_update) == 56, "sample.blood mirrors this");
+
+void nabz_update_start(void);                // once, after the window opens
+void nabz_update_state(nabz_update *out);
+void nabz_update_set_mode(uint32_t mode);    // stored; a mode never chosen is AUTO, or what 0.2 was told
+void nabz_update_check(void);                // "Check now", in any mode
+void nabz_update_install(void);              // "Install now" and "Restart now"
+void nabz_update_cancel(void);               // while checking or downloading
+void nabz_update_quiet(void);                // the moment is quiet: install now if the mode is AUTO and one is ready
+void nabz_update_introduced(void);           // INTRODUCE has been shown
+void nabz_update_dismiss(void);              // "not now" for the version found: sets DISMISSED
+void nabz_update_page(void);                 // the releases page in the browser
+// Once, then 0: after a restart, "updated from X" or "rolled back from X", with X in out (32 bytes).
+enum { NABZ_HAPPENED_NOTHING, NABZ_HAPPENED_UPDATED, NABZ_HAPPENED_ROLLED_BACK };
+uint32_t nabz_update_happened(uint8_t *out, size_t cap);
+// How this start should come up: not after an update, with the window open, or only in the menu bar.
+enum { NABZ_RELAUNCH_NONE, NABZ_RELAUNCH_OPEN, NABZ_RELAUNCH_CLOSED };
+uint32_t nabz_update_relaunch(void);

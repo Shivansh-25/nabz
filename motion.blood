@@ -1,0 +1,171 @@
+/// Motion in Trace and Dither: after a change everything glides to its new place on one clock, then
+/// nothing is drawn until the next reading or input. Liquid moves by its own springs.
+namespace nabz
+
+/// Lines, points and the peaks of the columns.
+pub const LINE_S: f32 = 0.28
+/// The large numbers count.
+pub const COUNT_S: f32 = 0.2
+/// Rows changing places.
+pub const ROWS_S: f32 = 0.24
+pub const OPEN_S: f32 = 0.16
+pub const CLOSE_S: f32 = 0.14
+/// New and ended rows.
+pub const FADE_S: f32 = 0.22
+/// Changing what the panel shows.
+pub const PANEL_S: f32 = 0.14
+/// The fade that takes the place of movement under Reduce Motion.
+pub const CALM_S: f32 = 0.12
+
+/// Counts up to `end`. Below zero it waits for its first frame, so that a late one does not skip.
+@derive(Copy) pub struct Clock { pub t: f32 = 0.0, pub end: f32 = 0.0 }
+
+pub fn Clock.start(end: f32) -> Clock { Clock { t: -1.0, end } }
+
+pub fn Clock.running(c: Clock) -> bool { c.t < c.end }
+
+/// How far along `over` seconds it is, 0 to 1. A clock that has ended is all the way.
+pub fn Clock.part(c: Clock, over: f32) -> f32 {
+    if !c.running() { return 1.0 }
+    std.num.clamp(c.t / over, 0.0, 1.0)
+}
+
+/// Moves on by `dt`. True while a frame is to be drawn for it, the last one included.
+pub fn Clock.tick(mut c: Clock, dt: f32) -> bool {
+    if !c.running() { return false }
+    c.t = if c.t < 0.0 { 0.0 } else { std.num.min(c.t + dt, c.end) }
+    true
+}
+
+/// A row that left the list, drawn once more while it fades.
+pub struct Ghost { pub pid: u32 = 0, pub at: u64 = 0, pub depth: u32 = 0, pub name: str = "", pub cpu: str = "", pub mem: str = "" }
+
+/// Where things were before the change that is now gliding.
+pub struct Motion {
+    /// Cores, graphs, numbers and the scene.
+    pub data: Clock = Clock {}
+    /// The lines move on by one reading. Not so for a jump from the past to now.
+    pub slide: bool = false
+    /// Each core's load and peak before.
+    pub from: Vec<(f32, f32)> = []
+    /// Where the large numbers started.
+    pub cpu: f32 = 0.0
+    pub mem: f64 = 0.0
+    pub press: f32 = 0.0
+    pub rows: Clock = Clock {}
+    /// Seconds the rows take to move, and to fade.
+    pub glide: f32 = ROWS_S
+    pub fade: f32 = FADE_S
+    /// Where each row was, by pid.
+    pub was: std.Map<u32, u64> = std.Map.new()
+    pub gone: Vec<Ghost> = []
+    pub panel: Clock = Clock {}
+    /// A row opening to hold the offer to force an app's helpers too.
+    pub grow: Clock = Clock {}
+}
+
+/// Slows into place without passing it.
+pub fn ease(p: f32) -> f32 {
+    let q = 1.0 - p
+    1.0 - q * q * q * q
+}
+
+/// The same, a little less sharply, for counting.
+pub fn ease_count(p: f32) -> f32 {
+    let q = 1.0 - p
+    1.0 - q * q * q
+}
+
+/// How far lines, points and peaks have glided. Under Reduce Motion they are there at once.
+pub fn App.glided(a: App) -> f32 { if a.reduced { 1.0 } else { ease(a.motion.data.part(LINE_S)) } }
+
+/// Whether there is anyone to glide for. Hidden, covered or resting, a window goes straight there.
+priv fn App.glides(a: App) -> bool { a.plain() && !a.covered && a.resting == 0 }
+
+/// Keeps where the figures are now, before they change.
+pub fn App.hold_figures(mut a: App) {
+    a.motion.from.clear()
+    if !a.glides() { return }
+    a.motion.cpu = a.shown_cpu
+    a.motion.mem = a.shown_mem
+    a.motion.press = a.shown_press
+    for i in 0..a.snap.loads.len() { a.motion.from.push((std.num.clamp(a.snap.loads[i], 0.0, 1.0), a.peak(i))) }
+}
+
+/// Starts the glide from the figures kept to those shown now.
+pub fn App.glide_figures(mut a: App, slide: bool) {
+    if !a.plain() || a.motion.from.is_empty() { return }
+    a.motion.slide = slide
+    // Under Reduce Motion nothing is left to move but the scene, which fades.
+    a.motion.data = Clock.start(if a.reduced { CALM_S } else { LINE_S })
+    a.shown_cpu = a.motion.cpu
+    a.shown_mem = a.motion.mem
+    a.shown_press = a.motion.press
+}
+
+/// The rows as they stand, before they change.
+pub fn App.rows_were(a: App) -> (std.Map<u32, u64>, Vec<Ghost>) {
+    let was: std.Map<u32, u64> = std.Map.new()
+    let seen: Vec<Ghost> = []
+    if !a.glides() { return (was, seen) }
+    for i in 0..a.rows.len() { was.insert(a.rows[i].pid, i) }
+    // Only rows in view can be seen to go.
+    let first = std.num.min((std.num.max(a.scroll, 0.0) / a.theme().row_h).to_u64(), a.rows.len())
+    for i in first..std.num.min(a.rows.len(), first + a.visible().to_u64() + 1) {
+        let r = a.rows[i]
+        if r.ix.to_u64() >= a.snap.procs.len() { continue }
+        let p: view Proc = a.snap.procs[r.ix.to_u64()]
+        seen.push(Ghost { pid: r.pid, at: i, depth: r.depth, name: p.name.clone(), cpu: percent_text(r.cpu), mem: size_text(r.mem) })
+    }
+    (was, seen)
+}
+
+/// Glides the rows from where they were. None moves while the pointer is over the list or a question
+/// is open.
+pub fn App.glide_rows(mut a: App, move were: (std.Map<u32, u64>, Vec<Ghost>), glide: f32, fade: f32) {
+    let (was, seen) = move were
+    a.motion.rows = Clock {}
+    a.motion.gone.clear()
+    if !a.plain() || a.held || a.asking() || was.len() == 0 { return }
+    let here: std.Set<u32> = std.Set.new()
+    let moved = false
+    for i in 0..a.rows.len() {
+        let pid = a.rows[i].pid
+        let _ = here.insert(pid)
+        if was.lookup(pid) != .Some(i) { moved = true }
+    }
+    for g in move seen {
+        if !here.contains(g.pid) { a.motion.gone.push(move g); moved = true }
+    }
+    if !moved { return }
+    a.motion.was = move was
+    a.motion.glide = glide
+    a.motion.fade = fade
+    a.motion.rows = Clock.start(std.num.max(glide, fade))
+}
+
+/// Puts the rows where they are going, at once.
+pub fn App.land_rows(mut a: App) {
+    a.motion.rows = Clock {}
+    a.motion.gone.clear()
+}
+
+/// The clocks of Trace and Dither. False once everything has landed.
+pub fn App.move_plain(mut a: App, dt: f32) -> bool {
+    let data = a.motion.data.tick(dt)
+    let rows = a.motion.rows.tick(dt)
+    let panel = a.motion.panel.tick(dt)
+    let grow = a.motion.grow.tick(dt)
+    if a.motion.data.running() {
+        let q = if a.reduced { 1.0 } else { ease_count(a.motion.data.part(COUNT_S)) }
+        a.shown_cpu = a.motion.cpu + (a.cpu - a.motion.cpu) * q
+        a.shown_mem = a.motion.mem + (a.used().to_f64() - a.motion.mem) * q.to_f64()
+        a.shown_press = a.motion.press + (a.press - a.motion.press) * q
+    } else {
+        a.shown_cpu = a.cpu
+        a.shown_mem = a.used().to_f64()
+        a.shown_press = a.press
+    }
+    if !a.motion.rows.running() && !a.motion.gone.is_empty() { a.motion.gone.clear() }
+    data || rows || panel || grow
+}

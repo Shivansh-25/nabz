@@ -50,7 +50,8 @@ Needs Blood 0.0.26 and Apple's command line tools.
     scripts/dmg.sh         # dist/Nabz-<version>.dmg and its checksum, from that app
     blood check . && blood test .
 
-`native/sampler_test.c`, `native/end_test.m` and `native/life_test.m` test the native parts. Each says how to build it.
+`native/sampler_test.c`, `native/end_test.m`, `native/life_test.m`, `native/menu_test.m` and `native/update_test.m` test the
+native parts. Each says how to build it. `scripts/update-e2e.sh` updates a throwaway copy from a local server.
 
 ## The five vitals
 
@@ -74,10 +75,12 @@ Critical are macOS's own verdict.
   (10 minutes at 2 s). Esc returns. Nothing can be ended while you look at the past.
 - **Mark.** Press `m`, do something, and see CPU time and memory since then, with what is new.
 - **Awake.** A process that keeps the Mac from sleeping says so. Pick it to read why.
-- **Clear the desk.** Lists apps you have not used for 30 minutes and asks the ones you tick to quit, never by force.
+- **Open apps.** Press `a`: every app in the Dock with its memory and when you last used it. `Quit` asks that one app, never by force.
 - **Overnight.** After an hour or more asleep, a card says what ran and how far the battery fell, if that was worth telling.
-- **Tremble.** The liquid shivers when your apps wake the Mac more than 3,000 times a second.
-- **New versions.** Off unless you turn it on. Then Nabz asks GitHub once a day and links to the page. It downloads nothing.
+- **Tremble.** In Liquid, the liquid shivers when your apps wake the Mac more than 3,000 times a second.
+- **Looks.** Liquid is red liquid in glass, Trace is clean lines and history, Dither is ordered dots and glow.
+- **Updates.** Nabz asks GitHub once a day, downloads a new version, checks its signature and installs it when you are not
+  using it. `Tell me` only says one is out; `Off` asks nothing.
 
 ## Keys
 
@@ -98,6 +101,7 @@ Press `?` for this list in the app. The arrows, Return and Cmd+Delete work too.
 | `yy` `yp` `yc` | copy path, PID, command |
 | `dd` | ask to end the picked row, then `y` or `n` |
 | `1` to `5` | the tiles |
+| `a` | open apps |
 | `p` | pause; back to live when looking at the past |
 | `Cmd ,` | settings |
 
@@ -107,14 +111,17 @@ Press `?` for this list in the app. The arrows, Return and Cmd+Delete work too.
 
 | Setting | Choices (first is the default) |
 |---|---|
-| Open at login | Off, On: starts in the menu bar, without a window |
-| Closing the window | Hides, Quits |
-| Menu bar | Both, CPU, Mem, Vial (no figures) |
+| Look | Liquid, Trace, Dither |
+| Cores (Trace and Dither) | Scopes, Columns |
+| Scene (Dither) | Pulse, Horizon |
+| Menu bar | Both, CPU, Mem, Dot (no figures) |
+| Pressure dot | On, Off |
 | Menu bar refresh | 5 s; also 2, 10 or 30 s |
 | Window refresh | 2 s; also 1 or 5 s |
 | While you use other apps | Rest, Live: keeps your pace and the animation, for more memory and CPU |
-| Liquid | Moves, Still |
-| New versions | Off, Tell me: asks GitHub once a day |
+| Closing the window | Hides, Quits |
+| Open at login | Off, On: starts in the menu bar, without a window |
+| Updates | Automatic, Tell me, Off |
 
 View, tile and sorting are remembered without asking.
 
@@ -129,13 +136,13 @@ Nabz refuses to end itself, other users' processes, and those your login session
 
 ## Menu bar and resting
 
-The menu bar shows CPU and memory in use for as long as Nabz runs, and a small vial for memory pressure.
-It turns red from 65%, or when macOS calls the pressure high. Its menu has both with a level, shows what memory is made of
-and how much is swapped to disk,
+The menu bar shows CPU and memory in use for as long as Nabz runs, and a round dot for memory pressure as macOS
+reports it: green, orange or red. The menu and the tooltip say it in words. Its menu has both with a level, shows what
+memory is made of and how much is swapped to disk,
 and the three apps using most of each; click one to see it in the window. Closing the window (red button, Cmd+W) leaves Nabz there,
 unless you chose Quits. Cmd+Q always quits.
 
-While Nabz is the app you are using, the liquid moves and the pace is the one you chose. Otherwise
+While Nabz is the app you are using, the look moves and the pace is the one you chose. Otherwise
 it rests: a redraw every 5 seconds, every 10 after a minute, every 30 after ten minutes, and no
 animation. The menu bar keeps its own pace, and slows the same way once nobody touches the Mac. The footer says so. A Mac nobody has touched for 5 minutes counts as unused too.
 
@@ -151,7 +158,7 @@ The order holds still while the pointer is over the list.
 ## Limits
 
 - Project names, ports and wake-ups are only known for your own processes.
-- Rewind, Mark and the desk start counting when Nabz starts. Nothing is kept after it quits.
+- Rewind, Mark and last-used times start counting when Nabz starts. No history is kept after it quits.
 - "–" means macOS will not tell. Disk use and CPU power are only known for your own processes.
 - Per-process network covers open connections. Very short ones can be missed.
 - CPU power leaves out the screen, graphics and radios, so it is far below the whole Mac's.

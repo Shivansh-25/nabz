@@ -68,7 +68,7 @@ priv fn App.show_reading(mut a: App, i: u64) {
         a.marked = false
         // Nothing from the past can be ended, so a question does not come along.
         if a.ending.stage == .Ask || a.ending.stage == .Failed || a.ending.stage == .Stuck { a.ending = Ending {} }
-        if a.sheet == .Desk { a.sheet = .None }
+        if a.sheet == .Apps { a.sheet = .None }
         a.shake = Shake {}
     }
     a.seq = seq
@@ -77,11 +77,16 @@ priv fn App.show_reading(mut a: App, i: u64) {
 
 pub fn App.go_live(mut a: App) {
     if !a.rewound { return }
+    let were = a.rows_were()
+    a.hold_figures()
     a.snap = std.mem.replace(mut a.ahead, Snapshot {})
     a.rewound = false
     a.gone_rows.clear()
     a.redo()
     if a.picked is .Some(pid) { if a.find(pid).is_none() { a.picked = .None } }
+    // Back to now glides. Dragging through the past follows the hand.
+    a.glide_figures(false)
+    a.glide_rows(move were, ROWS_S, FADE_S)
 }
 
 /// Shows another moment: levels snap, and the list is sorted afresh.

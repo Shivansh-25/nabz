@@ -381,6 +381,8 @@ static void test_capture(void) {
 
 static void test_live(void) {
     assert(sizeof(nabz_proc) == 272 && sizeof(nabz_core) == 32 && sizeof(nabz_system) == 176);
+    assert(sizeof(nabz_update) == 56 && offsetof(nabz_update, state) == 0 && offsetof(nabz_update, why) == 4 && offsetof(nabz_update, percent) == 8);
+    assert(offsetof(nabz_update, mode) == 12 && offsetof(nabz_update, flags) == 16 && offsetof(nabz_update, pad) == 20 && offsetof(nabz_update, version) == 24);
     int32_t n = sample(1);
     assert(sys.mem_total > 0 && sys.mem_app && sys.mem_wired && sys.mem_cached);
     assert(sys.mem_app + sys.mem_wired + sys.mem_compressed + sys.mem_cached + sys.mem_free == sys.mem_total);

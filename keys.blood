@@ -2,18 +2,34 @@
 namespace nabz
 
 /// The right side shows one of these in place of the vitals.
-@derive(Copy, Eq) pub enum Sheet { None, Settings, Keys, Desk }
+@derive(Copy, Eq) pub enum Sheet { None, Settings, Keys, Apps }
 
-@derive(Copy, Eq) pub enum Choice { QuitOnClose, StayLive, Still, News }
+@derive(Copy, Eq) pub enum Choice { QuitOnClose, StayLive, Dot }
 
-/// Figures beside the pressure dot in the menu bar.
-@derive(Copy, Eq) pub enum Bar { Both, Cpu, Memory, Vial }
+/// How the main window is drawn: glass tubes, clean lines, or ordered dots.
+@derive(Copy, Eq) pub enum Look { Liquid, Trace, Dither }
+
+/// How Trace and Dither draw a core: with its history, or as one upright bar.
+@derive(Copy, Eq) pub enum CoreStyle { Scopes, Columns }
+
+/// The scene in the lower right of Dither.
+@derive(Copy, Eq) pub enum Scenery { Pulse, Horizon }
+
+/// Figures beside the pressure dot in the menu bar, or the dot alone.
+@derive(Copy, Eq) pub enum Bar { Both, Cpu, Memory, Dot }
 
 /// Seconds between menu bar readings that can be chosen.
 pub const BAR_PACES: [u64; 4] = [2, 5, 10, 30]
-priv const BARS: [Bar; 4] = [Bar.Both, Bar.Cpu, Bar.Memory, Bar.Vial]
+priv const BARS: [Bar; 4] = [Bar.Both, Bar.Cpu, Bar.Memory, Bar.Dot]
+priv const LOOKS: [Look; 3] = [Look.Liquid, Look.Trace, Look.Dither]
+priv const CORE_STYLES: [CoreStyle; 2] = [CoreStyle.Scopes, CoreStyle.Columns]
+priv const SCENERIES: [Scenery; 2] = [Scenery.Pulse, Scenery.Horizon]
 
-pub fn Bar.index(b: Bar) -> u64 { match b { .Both => 0, .Cpu => 1, .Memory => 2, .Vial => 3 } }
+pub fn Look.index(l: Look) -> u64 { match l { .Liquid => 0, .Trace => 1, .Dither => 2 } }
+pub fn CoreStyle.index(c: CoreStyle) -> u64 { match c { .Scopes => 0, .Columns => 1 } }
+pub fn Scenery.index(s: Scenery) -> u64 { match s { .Pulse => 0, .Horizon => 1 } }
+
+pub fn Bar.index(b: Bar) -> u64 { match b { .Both => 0, .Cpu => 1, .Memory => 2, .Dot => 3 } }
 
 /// An empty store means these defaults.
 @derive(Copy, Eq) pub struct Settings {
@@ -23,14 +39,18 @@ pub fn Bar.index(b: Bar) -> u64 { match b { .Both => 0, .Cpu => 1, .Memory => 2,
     pub bar_pace: u64 = 1
     /// Keeps the full pace and motion while another app is in use.
     pub stay_live: bool = false
-    /// The liquid jumps to its level.
-    pub still: bool = false
-    /// Look once a day whether a newer Nabz is out.
-    pub news: bool = false
+    pub look: Look = .Liquid
+    pub cores: CoreStyle = .Scopes
+    pub scene: Scenery = .Pulse
+    /// The round pressure dot beside the figures. Without figures it is all there is.
+    pub dot: bool = true
+    pub apps_sort: AppSort = .Memory
 }
 
-/// Names in the store, in the order of `App.prefs`.
-pub const PREFS: [str; 14] = ["quitOnClose", "menuShows", "stayLive", "still", "pace", "shape", "lens", "sortCpu", "sortMemory", "sortDisk", "sortNetwork", "sortBattery", "menuPace", "news"]
+/// Names in the store, in the order of `App.prefs`. "still" is what 0.2 stored; it is only read, so
+/// that whoever had it gets Trace. "news" is what 0.2 stored for its daily look; native/update.m
+/// reads it, and nothing here writes it. The "upd" ones are what a restart left to be told.
+pub const PREFS: [str; 23] = ["quitOnClose", "menuShows", "stayLive", "still", "pace", "shape", "lens", "sortCpu", "sortMemory", "sortDisk", "sortNetwork", "sortBattery", "menuPace", "news", "look", "cores", "scene", "pressureDot", "appsSort", "updKind", "updVersion", "updInstalled", "updShown"]
 pub const UNSET: i32 = -1
 
 priv const SORTS: [Sort; 8] = [Sort.Cpu, Sort.Memory, Sort.Name, Sort.Read, Sort.Write, Sort.Down, Sort.Up, Sort.Power]
@@ -52,16 +72,24 @@ priv fn sorts_of(l: Lens) -> Vec<Sort> {
 }
 
 /// Everything worth keeping for the next start.
-pub fn App.prefs(a: App) -> [i32; 14] {
+pub fn App.prefs(a: App) -> [i32; 23] {
     let s = a.settings
-    let out = [flag(s.quit_on_close), s.bar.index().to_i32(), flag(s.stay_live), flag(s.still), a.pace.to_i32(), shape_ix(a.shape).to_i32(), a.lens.index().to_i32(), 0, 0, 0, 0, 0, s.bar_pace.to_i32(), flag(s.news)]
+    let n = a.note_kept
+    // Nothing is written over "still" or "news": an `UNSET` there never differs from what was taken over.
+    let out = [flag(s.quit_on_close), s.bar.index().to_i32(), flag(s.stay_live), UNSET, a.pace.to_i32(), shape_ix(a.shape).to_i32(), a.lens.index().to_i32(), 0, 0, 0, 0, 0, s.bar_pace.to_i32(), UNSET, s.look.index().to_i32(), s.cores.index().to_i32(), s.scene.index().to_i32(), flag(s.dot), if s.apps_sort == .LastUsed { 1 } else { 0 }, match n.kind { .Nothing => 0, .Updated => 1, .RolledBack => 2 }, n.version.to_i32(), n.at_s.to_i32(), n.shown_s.to_i32()]
     for i in 0..LENSES.len { out[7 + i] = sort_ix(a.sorts[i]) }
     out
 }
 
 /// Takes stored values over. Anything missing or out of range keeps its default.
-pub fn App.restore(mut a: App, p: [i32; 14]) {
-    a.settings = Settings { quit_on_close: p[0] == 1, stay_live: p[2] == 1, still: p[3] == 1, news: p[13] == 1 }
+pub fn App.restore(mut a: App, p: [i32; 23]) {
+    a.settings = Settings { quit_on_close: p[0] == 1, stay_live: p[2] == 1, dot: p[17] != 0 }
+    if p[18] == 1 { a.settings.apps_sort = .LastUsed }
+    let kind: Happened = if p[19] == 1 { .Updated } else if p[19] == 2 { .RolledBack } else { .Nothing }
+    a.note_kept = if kind == .Nothing || p[20] <= 0 { Note {} } else { Note { kind, version: p[20].to_u32(), at_s: std.num.max(p[21], 0).to_u64(), shown_s: std.num.max(p[22], 0).to_u64() } }
+    if p[14] >= 0 && p[14] < 3 { a.settings.look = LOOKS[p[14].to_u64()] } else if p[3] == 1 { a.settings.look = .Trace }
+    if p[15] >= 0 && p[15] < 2 { a.settings.cores = CORE_STYLES[p[15].to_u64()] }
+    if p[16] >= 0 && p[16] < 2 { a.settings.scene = SCENERIES[p[16].to_u64()] }
     if p[1] >= 0 && p[1] < 4 { a.settings.bar = BARS[p[1].to_u64()] }
     if p[12] >= 0 && p[12] < 4 { a.settings.bar_pace = p[12].to_u64() }
     if p[4] >= 0 && p[4] < PACES.len.to_i32() { a.pace = p[4].to_u64() }
@@ -79,15 +107,22 @@ pub fn App.choose(mut a: App, c: Choice, on: bool) {
     match c {
         .QuitOnClose => a.settings.quit_on_close = on
         .StayLive => a.settings.stay_live = on
-        .Still => { a.settings.still = on; if on { a.settle() } }
-        .News => { a.settings.news = on; if !on { a.news = ""; a.menu_stale = true } }
+        .Dot => a.settings.dot = on
     }
+}
+
+/// A change shows at once: nothing is left over from the look before.
+pub fn App.wear(mut a: App, l: Look) {
+    a.settings.look = l
+    a.settle()
+    a.rows.clear()
+    a.arrange()
 }
 
 // ---- Vim, the basics ----
 
 /// Ctrl+D and Ctrl+U come as `Msg.Page`. "p" comes as `Msg.Pause`.
-pub const VIM_KEYS: str = "jkhlgGEd/?ynHL:moc"
+pub const VIM_KEYS: str = "jkhlgGEd/?ynHL:moca"
 
 fn App.place(a: App) -> Option<u64> {
     let .Some(pid) = a.picked else { return .None }
@@ -163,6 +198,7 @@ pub fn App.vim(mut a: App, ch: u32) {
         'm' => a.act(.Mark)
         'o' => a.act(.Open)
         '?' => a.act(.Sheet(.Keys))
+        'a' => a.act(.Sheet(.Apps))
         _ => {}
     }
 }

@@ -1,0 +1,280 @@
+/// Nabz updating itself, as the window says it. The updater is native/update.m; here are its states
+/// as plain values, the words for them, what a restart leaves to be told, and when it is quiet.
+namespace nabz
+
+pub const UPDATE_OFF: u32 = 0
+pub const UPDATE_TELL: u32 = 1
+pub const UPDATE_AUTO: u32 = 2
+
+pub const U_IDLE: u32 = 0
+pub const U_CHECKING: u32 = 1
+pub const U_CURRENT: u32 = 2
+pub const U_FOUND: u32 = 3
+pub const U_DOWNLOADING: u32 = 4
+pub const U_READY: u32 = 5
+pub const U_INSTALLING: u32 = 6
+pub const U_FAILED: u32 = 7
+pub const U_CANNOT: u32 = 8
+pub const U_OFFLINE: u32 = 9
+
+pub const WHY_OFFLINE: u32 = 1
+pub const WHY_SERVER: u32 = 2
+pub const WHY_SIGNATURE: u32 = 3
+pub const WHY_NOT_NEWER: u32 = 4
+pub const WHY_SIZE: u32 = 5
+pub const WHY_HASH: u32 = 6
+pub const WHY_IMAGE: u32 = 7
+pub const WHY_BUNDLE: u32 = 8
+pub const WHY_SPACE: u32 = 9
+pub const WHY_BUSY: u32 = 11
+pub const WHY_SWAP: u32 = 12
+pub const WHY_STAYED: u32 = 13
+pub const WHY_DID_NOT_OPEN: u32 = 14
+pub const WHY_NOT_APP: u32 = 15
+pub const WHY_TRANSLOCATED: u32 = 16
+pub const WHY_READONLY: u32 = 17
+pub const WHY_PERMISSION: u32 = 18
+pub const WHY_VOLUME: u32 = 19
+pub const WHY_CHANGED: u32 = 20
+pub const WHY_NO_KEY: u32 = 21
+pub const WHY_UNSIGNED: u32 = 22
+pub const WHY_MACOS: u32 = 23
+
+/// `flags`: say once that Nabz updates itself; "not now" for the version found.
+pub const UPDATE_INTRODUCE: u32 = 1
+pub const UPDATE_DISMISSED: u32 = 2
+
+pub struct Update {
+    pub state: u32 = 0
+    pub why: u32 = 0
+    pub percent: u32 = 0
+    pub mode: u32 = 2
+    pub flags: u32 = 0
+    /// The newer version, "0.3.1", empty when none is known.
+    pub version: str = ""
+}
+
+pub fn update_of(r: RawUpdate) -> Update {
+    let end: u64 = 0
+    while end < 32 && r.version[end] != 0 { end += 1 }
+    Update { state: r.state, why: r.why, percent: r.percent, mode: r.mode, flags: r.flags, version: std.text.from_utf8_lossy(r.version[0..end]) }
+}
+
+/// What the person asked of the updater.
+@derive(Copy, Eq) pub enum UpdateAct { Check, Install, Cancel, Page }
+
+/// A click on a notice in the footer.
+@derive(Copy, Eq) pub enum NoticeAct {
+    Dismiss
+    /// The one-time note: open Settings, or just go on.
+    Change, Ok
+    Page, Install
+}
+
+/// What the window loop has to tell the updater.
+@derive(Copy, Eq) pub enum Tell { Mode(u32), Check, Install, Cancel, Page, Dismiss, Introduced }
+
+@derive(Copy, Eq) pub enum Happened { Nothing, Updated, RolledBack }
+
+/// What a restart left to be told, kept until it has been seen.
+@derive(Copy) pub struct Note {
+    pub kind: Happened = .Nothing
+    /// The version updated to, or the one that did not start, as `version_code`.
+    pub version: u32 = 0
+    /// When it happened, and when the notice was first in an open window: seconds since 1970, 0 never.
+    pub at_s: u64 = 0
+    pub shown_s: u64 = 0
+}
+
+/// Longest an "Updated to" notice stays: a day once seen, a week whether seen or not.
+pub const SEEN_KEPT_S: u64 = 86400
+pub const UNSEEN_KEPT_S: u64 = 604800
+
+/// "0.3.1" as 3001, so that it can be kept as a number. 0 for what is not a version.
+pub fn version_code(v: str) -> u32 {
+    let parts = v.split(".")
+    if parts.len() < 2 { return 0 }
+    let out: u32 = 0
+    for i in 0..3u64 {
+        let n: u32 = 0
+        if i < parts.len() {
+            if parts[i].len() == 0 || parts[i].len() > 3 { return 0 }
+            for c in parts[i].chars() {
+                if c < '0' || c > '9' { return 0 }
+                n = n * 10 + (c - '0')
+            }
+        }
+        out = out * 1000 + n
+    }
+    out
+}
+
+pub fn version_text(code: u32) -> str { "${code / 1000000}.${code / 1000 % 1000}.${code % 1000}" }
+
+pub fn App.update_arrived(mut a: App, move u: Update) {
+    if u.state != a.update.state || u.mode != a.update.mode || u.version != a.update.version || u.flags != a.update.flags { a.menu_stale = true }
+    a.update = u
+}
+
+pub fn App.set_updates(mut a: App, mode: u32) {
+    if mode > UPDATE_AUTO { return }
+    a.update.mode = mode
+    a.update.flags &= ~UPDATE_INTRODUCE
+    a.menu_stale = true
+    a.todo.push(.Update(.Mode(mode)))
+}
+
+pub fn App.update_act(mut a: App, act: UpdateAct) {
+    a.todo.push(.Update(match act { .Check => Tell.Check, .Install => Tell.Install, .Cancel => Tell.Cancel, .Page => Tell.Page }))
+}
+
+// ---- The line under Updates in Settings ----
+
+@derive(Copy, Eq) pub enum Tone { Quiet, Ready, Wrong }
+
+pub struct UpdateRow {
+    pub words: str = ""
+    pub tone: Tone = .Quiet
+    /// "Notes" after the words, opening the releases page.
+    pub notes: bool = false
+    /// The word on the right, empty for none.
+    pub action: str = ""
+    pub act: UpdateAct = .Check
+    /// Shown, but it does nothing for now.
+    pub waiting: bool = false
+}
+
+/// Why this copy cannot replace itself. A reason with no words of its own says where the trouble is.
+priv fn cannot_words(why: u32, v: str) -> str {
+    match why {
+        16 | 17 => "Move Nabz to Applications to update"
+        23 => "$v needs a newer macOS"
+        21 | 22 => "This copy cannot update itself"
+        20 => "The app changed. Reopen Nabz"
+        _ => "Cannot update from this folder"
+    }
+}
+
+/// The download was checked and did not pass.
+priv fn unverified(why: u32) -> bool { why >= WHY_SIGNATURE && why <= WHY_BUNDLE }
+
+/// No key to check a download with, or a release with no signature: it can still be fetched by hand.
+priv fn by_hand(u: view Update) -> bool { (u.why == WHY_NO_KEY || u.why == WHY_UNSIGNED) && u.version != "" }
+
+pub fn App.update_row(a: App) -> UpdateRow {
+    let u: view Update = a.update
+    let v = if u.version == "" { "The update" } else { u.version.clone() }
+    let own = if a.version == "" { "This build" } else { "Version ${a.version}" }
+    match u.state {
+        1 => UpdateRow { words: "Checking…", action: "Check now", waiting: true }
+        2 => UpdateRow { words: if a.version == "" { "Up to date" } else { "${a.version} is up to date" }, action: "Check now" }
+        3 => UpdateRow { words: "$v is out", tone: .Ready, notes: true, action: "Install", act: .Install }
+        4 => if u.percent >= 100 { UpdateRow { words: "Preparing $v…" } } else { UpdateRow { words: "Downloading $v… ${u.percent}%", action: "Cancel", act: .Cancel } }
+        5 => UpdateRow { words: "$v ready", tone: .Ready, action: "Restart now", act: .Install }
+        6 => UpdateRow { words: "Restarting…" }
+        7 => {
+            if u.why == WHY_DID_NOT_OPEN { UpdateRow { words: "$v didn't start; skipped", tone: .Wrong, action: "Try again", act: .Install } }
+            else if u.why == WHY_OFFLINE && u.version == "" { UpdateRow { words: "Offline", tone: .Wrong, action: "Check now" } }
+            else if unverified(u.why) { UpdateRow { words: "Could not verify $v", tone: .Wrong, action: "Try again", act: .Install } }
+            else if u.why == WHY_SPACE { UpdateRow { words: "Could not save it. Disk full?", tone: .Wrong, action: "Try again", act: if u.version == "" { UpdateAct.Check } else { UpdateAct.Install } } }
+            else if u.why == WHY_BUSY { UpdateRow { words: "Another Nabz is open", tone: .Wrong, action: "Try again", act: if u.version == "" { UpdateAct.Check } else { UpdateAct.Install } } }
+            else if u.why == WHY_SERVER && u.version == "" { UpdateRow { words: "Check failed", tone: .Wrong, action: "Try again" } }
+            else if u.why == WHY_SERVER || u.why == WHY_OFFLINE { UpdateRow { words: "Download failed", tone: .Wrong, action: "Try again", act: .Install } }
+            else { UpdateRow { words: "Update failed", tone: .Wrong, action: "Try again", act: if u.version == "" { UpdateAct.Check } else { UpdateAct.Install } } }
+        }
+        8 => if by_hand(u) { UpdateRow { words: "$v is out", tone: .Ready, action: "Open page", act: .Page } }
+        else { UpdateRow { words: cannot_words(u.why, v), tone: .Wrong, action: "Open page", act: .Page } }
+        9 => UpdateRow { words: "Offline", tone: .Wrong, action: "Check now" }
+        _ => UpdateRow { words: own, action: "Check now" }
+    }
+}
+
+// ---- The notice in the footer ----
+
+pub struct Notice {
+    pub words: str = ""
+    /// The words open the releases page.
+    pub linked: bool = false
+    /// The word after them that does something, empty for none.
+    pub action: str = ""
+    pub act: NoticeAct = .Dismiss
+    /// "Dismiss" or "OK" at the end.
+    pub close: str = "Dismiss"
+    pub closes: NoticeAct = .Dismiss
+}
+
+/// An update note that has not yet had its time.
+priv fn App.noted(a: App, kind: Happened) -> bool { a.note_kept.kind == kind && a.note_kept.version != 0 }
+
+/// A newer version this copy cannot install, that a person could still fetch.
+pub fn App.out_of_reach(a: App) -> bool { a.update.state == U_CANNOT && a.update.why != WHY_MACOS && a.update.version != "" }
+
+/// The one notice there is to give, the most pressing first.
+pub fn App.notice(a: App) -> Option<Notice> {
+    let u: view Update = a.update
+    if a.noted(.RolledBack) {
+        let kept = if a.version == "" { "the old one" } else { a.version.clone() }
+        return .Some(Notice { words: "${version_text(a.note_kept.version)} didn't start, kept $kept" })
+    }
+    if u.flags & UPDATE_INTRODUCE != 0 && u.mode == UPDATE_AUTO {
+        return .Some(Notice { words: "Nabz now updates itself", action: "Change", act: .Change, close: "OK", closes: .Ok })
+    }
+    if a.noted(.Updated) { return .Some(Notice { words: "Updated to ${version_text(a.note_kept.version)}", action: "What's new", act: .Page }) }
+    if u.state == U_READY && u.version != a.hidden_version { return .Some(Notice { words: "${u.version} ready", action: "Restart now", act: .Install }) }
+    if (u.state == U_FOUND || a.out_of_reach()) && u.mode == UPDATE_TELL && u.flags & UPDATE_DISMISSED == 0 {
+        let found = u.state == U_FOUND
+        return .Some(Notice { words: "${u.version} is out", linked: true, action: if found { "Install" } else { "Open page" }, act: if found { NoticeAct.Install } else { NoticeAct.Page } })
+    }
+    .None
+}
+
+pub fn App.notice_act(mut a: App, act: NoticeAct) {
+    let .Some(n) = a.notice() else { return }
+    let from_restart = a.noted(.RolledBack) || (a.noted(.Updated) && n.action == "What's new")
+    match act {
+        .Change | .Ok => {
+            a.update.flags &= ~UPDATE_INTRODUCE
+            a.todo.push(.Update(.Introduced))
+            if act == .Change { a.sheet = .Settings; a.fade_panel() }
+        }
+        .Install => a.todo.push(.Update(.Install))
+        .Page => {
+            a.todo.push(.Update(.Page))
+            // Reading what is new is having seen it.
+            if from_restart { a.note_kept = Note {} }
+        }
+        .Dismiss => {
+            if from_restart { a.note_kept = Note {} }
+            else if a.update.state == U_READY { a.hidden_version = a.update.version.clone() }
+            else {
+                a.update.flags |= UPDATE_DISMISSED
+                a.todo.push(.Update(.Dismiss))
+            }
+        }
+    }
+}
+
+/// After a restart: updated from an older version, or rolled back from the one in `from`.
+pub fn App.happened(mut a: App, kind: Happened, from: str, now_s: u64) {
+    let version = version_code(if kind == .Updated { a.version.clone() } else { from.clone() })
+    if kind == .Nothing || version == 0 { return }
+    a.note_kept = Note { kind, version, at_s: now_s }
+}
+
+/// The notice from a restart is on screen in an open window.
+pub fn App.note_seen(mut a: App, now_s: u64) {
+    if a.note_kept.kind != .Nothing && a.note_kept.shown_s == 0 { a.note_kept.shown_s = now_s }
+}
+
+/// "Updated to" goes by itself. That a version did not start waits to be read.
+pub fn App.expire_note(mut a: App, now_s: u64) {
+    let n = a.note_kept
+    if n.kind != .Updated { return }
+    if (n.shown_s != 0 && now_s >= n.shown_s + SEEN_KEPT_S) || now_s >= n.at_s + UNSEEN_KEPT_S { a.note_kept = Note {} }
+}
+
+/// Whether Nabz may restart into an update unasked: nothing of the person's is in hand.
+pub fn App.quiet(a: App, in_front: bool, menu_open: bool) -> bool {
+    !in_front && !menu_open && a.ending.stage == .Idle && !a.quitting() && !a.lately_refused()
+        && !a.rewound && !a.marked && a.query == "" && a.sheet != .Settings && a.sheet != .Keys
+}

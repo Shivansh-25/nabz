@@ -4,7 +4,7 @@
 /// `nabz --render SCENE small` draws it in the smallest window, 1920x1280 pixels.
 namespace nabz.shots
 
-priv const SCENES: str = "settings settings-other keys asking default tree picked search busy small memory disk network battery ending stuck names port marked rewound rewound-disk aim details desk desk-none desk-asked night night-power news tremble fresh"
+priv const SCENES: str = "settings settings-other keys asking default tree picked search busy small memory disk network battery ending stuck names port marked rewound rewound-disk aim details search-none apps apps-lastused apps-states apps-none apps-many night night-power tremble fresh"
 priv const GB: u64 = 1073741824
 priv const MB: u64 = 1048576
 
@@ -17,19 +17,22 @@ priv const STARTED_US: u64 = 1_767_079_080_000_000
 
 pub fn run(args: [str]) -> u8 needs { ui.WindowHost, nabz.Skin, std.sys.Stdio } {
     let scene = if args.len > 0 { args[0].clone() } else { "default" }
-    if !std.text.contains(SCENES, scene) {
-        std.sys.Stdio.eprintln("usage: nabz --render SCENE [small], one of: $SCENES")
+    let plain = std.text.starts_with(scene, "trace-") || std.text.starts_with(scene, "dither-")
+    let named = std.text.contains(SCENES, scene) || std.text.starts_with(scene, "update-") || std.text.starts_with(scene, "notice-")
+    if !plain && !named {
+        std.sys.Stdio.eprintln("usage: nabz --render SCENE [small|big], one of: $SCENES, update-STATE, notice-KIND, or trace- or dither- and then words as in trace-busy-columns")
         return 2
     }
     let small = scene == "small" || scene == "keys" || (args.len > 1 && args[1] == "small")
-    let (w, h) = if small { (960.0f32, 640.0f32) } else { (1240.0f32, 820.0f32) }
+    let big = args.len > 1 && args[1] == "big"
+    let (w, h) = if small { (960.0f32, 640.0f32) } else if big { (1790.0f32, 1120.0f32) } else { (1240.0f32, 820.0f32) }
     let sh = ui.Window.open(w, h, "Nabz", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless)
     if !sh.is_open() { return 3 }
     defer sh.close()
     nabz.load_font(mut sh)
     let app = nabz.App { w, h }
-    app.liquid = nabz.dress(sh)
-    if std.os.target_os() == 1 && !app.liquid { std.sys.Stdio.eprintln("nabz: the shaders do not compile"); return 6 }
+    app.shaders = nabz.dress(sh)
+    if std.os.target_os() == 1 && !app.shaders { std.sys.Stdio.eprintln("nabz: the shaders do not compile"); return 6 }
     stage(mut app, scene)
     render(mut app, mut sh, w, h)
 }
@@ -224,12 +227,81 @@ priv fn ten_later(mut a: nabz.App) {
     a.take(move s)
 }
 
-priv fn desk_apps() -> [nabz.DeskApp; 6] {
+/// Nabz started watching this long before the made-up moment.
+priv const WATCHED_S: u64 = 14400
+
+/// The made-up apps with a Dock icon and how long each has not been in front.
+priv fn dock_apps(many: bool) -> Vec<nabz.DeskApp> {
+    let out: Vec<nabz.DeskApp> = []
     let pids = [BROWSER, 600u32, 700, 800, 900, 970]
-    let unused = [2400u32, 5400, 2000, 11000, 7600, 3700]
-    let out = [nabz.DeskApp {}; 6]
-    for i in 0..pids.len { out[i] = nabz.DeskApp { pid: pids[i], unused_s: unused[i], start_us: STARTED_US } }
+    let unused = [20u32, 2500, 130, 11000, 5400, 14400]
+    for i in 0..pids.len { out.push(nabz.DeskApp { pid: pids[i], unused_s: unused[i], start_us: STARTED_US }) }
+    if many {
+        for i in 0..MORE_APPS.len { out.push(nabz.DeskApp { pid: 3900 + i.to_u32(), unused_s: 700 + 610 * i.to_u32(), start_us: STARTED_US }) }
+    }
     out
+}
+
+/// More apps than a window can list at once, one with a very long name.
+priv const MORE_APPS: [str; 12] = ["Mail", "Notes", "Calendar", "Figma", "Xcode", "Music", "Messages", "Safari", "Photos", "Terminal", "Obsidian", "Visual Studio Code Insiders for Very Large Workspaces"]
+
+/// Open apps, with the rows in the states the words of `scene` name.
+priv fn stage_apps(mut a: nabz.App, scene: str) {
+    let many = std.text.contains(scene, "many")
+    if many {
+        let s = readings(false)
+        serve(mut s)
+        for i in 0..MORE_APPS.len {
+            let n = i.to_u32()
+            proc(mut s.procs, 3900 + n, 1, 3900 + n, MORE_APPS[i], if i == 4 { 96.0 } else { 0.1 }, 900 - i * 61, 0, nabz.MEASURED | nabz.APP, 9)
+        }
+        a.take(move s)
+    }
+    if !std.text.contains(scene, "none") {
+        let apps = dock_apps(many)
+        a.apps_arrived(apps.view_of())
+    }
+    a.apps.since_s = NOW_S - WATCHED_S
+    if std.text.contains(scene, "lastused") { a.settings.apps_sort = .LastUsed }
+    a.act(.Sheet(.Apps))
+    if std.text.contains(scene, "states") {
+        a.clock = 1.0
+        a.act(.AskQuit(800))
+        let _ = a.apps_tick(nabz.STILL_AFTER + 1.0)
+        a.act(.AskQuit(900))
+        a.app_gone(970, STARTED_US)
+    }
+}
+
+/// The updater in the state the words after "update-" or "notice-" name.
+priv fn stage_update(mut a: nabz.App, scene: str) {
+    a.version = "0.3.0"
+    let u = nabz.Update { version: "0.3.1", mode: 2 }
+    if std.text.contains(scene, "notice-") {
+        if std.text.contains(scene, "rolled") { a.note_kept = nabz.Note { kind: .RolledBack, version: nabz.version_code("0.3.1"), at_s: NOW_S } }
+        else if std.text.contains(scene, "updated") { a.note_kept = nabz.Note { kind: .Updated, version: nabz.version_code("0.3.0"), at_s: NOW_S } }
+        else if std.text.contains(scene, "introduce") { u.version = ""; u.flags = nabz.UPDATE_INTRODUCE }
+        else if std.text.contains(scene, "out") { u.state = nabz.U_FOUND; u.mode = 1 }
+        else { u.state = nabz.U_READY }
+        a.update = u
+        return
+    }
+    let states: [(str, u32, u32)] = [
+        ("idle", nabz.U_IDLE, 0), ("checking", nabz.U_CHECKING, 0), ("current", nabz.U_CURRENT, 0), ("found", nabz.U_FOUND, 0)
+        ("downloading", nabz.U_DOWNLOADING, 0), ("preparing", nabz.U_DOWNLOADING, 0), ("ready", nabz.U_READY, 0), ("restarting", nabz.U_INSTALLING, 0)
+        ("skipped", nabz.U_FAILED, nabz.WHY_DID_NOT_OPEN), ("unverified", nabz.U_FAILED, nabz.WHY_SIGNATURE), ("busy", nabz.U_FAILED, nabz.WHY_BUSY)
+        ("full", nabz.U_FAILED, nabz.WHY_SPACE), ("changed", nabz.U_CANNOT, nabz.WHY_CHANGED)
+        ("lost", nabz.U_FAILED, nabz.WHY_SERVER), ("move", nabz.U_CANNOT, nabz.WHY_READONLY), ("macos", nabz.U_CANNOT, nabz.WHY_MACOS)
+        ("copy", nabz.U_CANNOT, nabz.WHY_UNSIGNED), ("folder", nabz.U_CANNOT, nabz.WHY_PERMISSION), ("offline", nabz.U_OFFLINE, 0)
+    ]
+    for one in states {
+        if std.text.contains(scene, "update-${one.0}") { u.state = one.1; u.why = one.2 }
+    }
+    u.percent = if std.text.contains(scene, "preparing") { 100 } else { 47 }
+    if std.text.contains(scene, "found") { u.mode = 1 }
+    if std.text.contains(scene, "update-off") { u.mode = 0; u.version = "" }
+    a.update = u
+    a.act(.Sheet(.Settings))
 }
 
 priv fn overnight(on_power: u32) -> nabz.Night {
@@ -253,14 +325,13 @@ priv fn first(scene: str, busy: bool) -> nabz.Snapshot {
             let long = index_of(s.procs.view_of(), 9000)
             s.procs[long].wakes = 1500.0
         }
-        "details" | "picked" | "battery" | "marked" | "news" | "aim" => { serve(mut s) }
-        "desk" | "desk-asked" => {
+        "details" | "picked" | "battery" | "marked" | "aim" => { serve(mut s) }
+        "apps" | "apps-lastused" | "apps-states" => {
             serve(mut s)
             // Of the apps only Zed is at work; the rest of the Mac goes on as usual.
             for i in 0..s.procs.len() {
                 let owner = s.procs[i].resp
-                if owner == BROWSER || owner == 600 || owner == 800 || owner == 900 || owner == 970 { s.procs[i].cpu *= 0.005 }
-                if owner == 700 { s.procs[i].cpu = if s.procs[i].pid == 701 { 14.0 } else { 0.0 } }
+                if owner == 800 || owner == 900 || owner == 970 { s.procs[i].cpu *= 0.005 }
             }
         }
         _ => {}
@@ -287,6 +358,7 @@ priv fn draw_past(mut a: nabz.App, busy: bool, n: u64 = nabz.HISTORY) {
 
 /// Puts the app in the state of a scene, with its liquid at rest.
 priv fn stage(mut a: nabz.App, scene: str) {
+    if std.text.starts_with(scene, "trace-") || std.text.starts_with(scene, "dither-") { plain_stage(mut a, scene); return }
     let busy = scene == "busy"
     // Just after launch there are only a few readings.
     let kept: u64 = if scene == "fresh" { 8 } else { nabz.HISTORY }
@@ -322,14 +394,16 @@ priv fn stage(mut a: nabz.App, scene: str) {
         if scene == "stuck" { a.act(.EndNow(false)); a.sent(0); a.watch(true, 4.0); a.ending.helpers = [(701, 1), (702, 1)]; a.act(.EndHelpers) }
     }
     if scene == "search" { a.act(.Search("helper")) }
+    if scene == "search-none" { a.act(.Search("zebra")) }
     match scene {
         "settings" => a.act(.Sheet(.Settings))
         "settings-other" => {
             // Every row on its last answer, and macOS still to allow the login item.
             a.act(.Sheet(.Settings))
-            a.settings = nabz.Settings { bar: .Vial, bar_pace: 3, stay_live: true, still: true, quit_on_close: true, news: true }
+            a.settings = nabz.Settings { bar: .Dot, bar_pace: 3, stay_live: true, quit_on_close: true }
             a.pace = 2
             a.login = 2
+            a.update.mode = 0
         }
         "keys" => a.act(.Sheet(.Keys))
         "names" => { for pid in [600u32, 601, 602, 603, 604] { a.act(.Toggle(pid)) } }
@@ -355,21 +429,100 @@ priv fn stage(mut a: nabz.App, scene: str) {
                 awake: "A development server is running"
             }
         }
-        "desk" | "desk-asked" => {
-            let apps = desk_apps()
-            a.desk_arrived(apps)
-            a.act(.Sheet(.Desk))
-            a.act(.DeskTick(900))
-            a.act(.DeskTick(970))
-            if scene == "desk-asked" { a.act(.DeskQuit) }
-        }
-        "desk-none" => a.act(.Sheet(.Desk))
         "night" => a.night_arrived(overnight(0))
         "night-power" => a.night_arrived(overnight(1))
-        "news" => a.news = "0.3.0"
         "tremble" => a.shake.age = 0.43
         _ => {}
     }
+    extras(mut a, scene)
+}
+
+/// What every look's scenes share.
+priv fn extras(mut a: nabz.App, scene: str) {
+    // Settings names the version that runs.
+    a.version = "0.3.0"
+    if std.text.contains(scene, "apps") { stage_apps(mut a, scene) }
+    if std.text.contains(scene, "update-") || std.text.contains(scene, "notice-") { stage_update(mut a, scene) }
+}
+
+/// Cores of each kind, for the counts a Mac can have.
+priv fn kinds_of(scene: str) -> Vec<(str, u64)> {
+    if std.text.contains(scene, "28") { return [("Super", 8u64), ("Performance", 20)] }
+    if std.text.contains(scene, "three") { return [("Super", 6u64), ("Performance", 12), ("Efficiency", 6)] }
+    if std.text.contains(scene, "eight") { return [("Performance", 4u64), ("Efficiency", 4)] }
+    [("Super", 5u64), ("Performance", 10)]
+}
+
+/// Loads that move as real ones do: each core about its own level, with a burst now and then.
+priv fn history(mut a: nabz.App, scene: str, n: u64) {
+    let busy = std.text.contains(scene, "busy")
+    let quiet = [0.62f32, 0.41, 0.33, 0.18, 0.12, 0.77, 0.69, 0.55, 0.38, 0.29, 0.24, 0.16, 0.11, 0.07, 0.04]
+    let kinds = kinds_of(scene)
+    let cores: u64 = 0
+    for k in kinds { cores += k.1 }
+    let base: Vec<f32> = Vec.with_capacity(cores)
+    for i in 0..cores {
+        let t = i.to_f32()
+        base.push(if cores == 15 { quiet[i] } else if i < 8 { std.num.max(0.66 - t * 0.07, 0.05) } else { std.num.max(0.03, 0.62 - (t - 8.0) * 0.031) })
+    }
+    let now: Vec<f32> = base.clone()
+    let spike: Vec<f32> = Vec.filled(cores, 0.0f32)
+    for r in 0..n {
+        let s = readings(busy)
+        serve(mut s)
+        s.at_s = NOW_S - (n - 1 - r) * 2
+        s.loads.clear()
+        s.kinds.clear()
+        for k in kinds { for _ in 0..k.1 { s.kinds.push(k.0.clone()) } }
+        for i in 0..cores {
+            let roll = chance(r * 977 + i * 131 + 7)
+            spike[i] = spike[i] * 0.55 + (if roll % 100 < 5 { 0.35 + (roll % 40).to_f32() * 0.01 } else { 0.0 })
+            let aim = std.num.min(base[i] * (if busy { 1.75 } else { 1.0 }), 1.0)
+            let noise = ((chance(roll + 3) % 1000).to_f32() / 1000.0 - 0.5) * aim * 0.22
+            now[i] += (aim - now[i]) * 0.3 + noise
+            s.loads.push(std.num.clamp(now[i] + spike[i], 0.005, 1.0))
+        }
+        a.take(move s)
+    }
+}
+
+/// Trace's and Dither's scenes, by the words in their names.
+priv fn plain_stage(mut a: nabz.App, scene: str) {
+    a.settings.look = if std.text.starts_with(scene, "trace-") { .Trace } else { .Dither }
+    if std.text.contains(scene, "columns") { a.settings.cores = .Columns }
+    if std.text.contains(scene, "horizon") { a.settings.scene = .Horizon }
+    history(mut a, scene, if std.text.contains(scene, "fresh") { 8 } else { 90 })
+    draw_past(mut a, false, if std.text.contains(scene, "fresh") { 8 } else { nabz.HISTORY })
+    a.settle()
+    if std.text.contains(scene, "memory") { a.act(.Look(.Memory)) }
+    if std.text.contains(scene, "disk") { a.act(.Look(.Disk)) }
+    if std.text.contains(scene, "network") { a.act(.Look(.Network)) }
+    if std.text.contains(scene, "battery") { a.act(.Look(.Battery)) }
+    // A question stands on a row the open browser would push out of sight.
+    let ends = std.text.contains(scene, "asking") || std.text.contains(scene, "ending") || std.text.contains(scene, "stuck")
+    if !ends { a.act(.Toggle(BROWSER)) }
+    if std.text.contains(scene, "picked") { a.act(.Pick(COMPILER)) }
+    if ends { a.act(.EndRow(700)) }
+    if std.text.contains(scene, "ending") || std.text.contains(scene, "stuck") { a.act(.EndNow(false)); a.sent(0) }
+    if std.text.contains(scene, "stuck") {
+        a.watch(true, 4.0)
+        a.ending.counted = true
+        if std.text.contains(scene, "helpers") { a.ending.helpers = [(701, 1), (702, 1)]; a.grow_row() }
+    }
+    if std.text.contains(scene, "settings") { a.act(.Sheet(.Settings)) }
+    if std.text.contains(scene, "keys") { a.act(.Sheet(.Keys)) }
+    if std.text.contains(scene, "details") {
+        a.act(.Reveal(604))
+        a.detail = nabz.Detail { pid: 604, start_us: STARTED_US, path: "/opt/homebrew/Cellar/node/24.1.0/bin/node", args: "node node_modules/.bin/vite --host --port 3000", awake: "A development server is running" }
+    }
+    if std.text.contains(scene, "night") { a.night_arrived(overnight(0)) }
+    if std.text.contains(scene, "rewound") { a.act(.Seek(0.82)) }
+    if std.text.contains(scene, "aim") { a.aim = .Some(50) }
+    if std.text.contains(scene, "marked") { a.act(.Mark); ten_later(mut a) }
+    a.settle()
+    extras(mut a, scene)
+    // A panel that extras opened has faded in.
+    a.settle()
 }
 
 priv fn render(mut app: nabz.App, mut sh: ui.Window, w: f32, h: f32) -> u8 needs { ui.WindowHost, std.sys.Stdio } {
